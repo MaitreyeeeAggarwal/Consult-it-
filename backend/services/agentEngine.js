@@ -14,9 +14,16 @@ import {
   CredibilitySchema,
 } from './reportSchemas.js';
 import { callUnifiedLLM } from './llmRouter.js';
+import { verifyReportClaims } from './claimVerificationService.js';
+import { extractStructuredFinancialDataset } from './financialExtractionService.js';
+import { runCalculationEngine } from './calculationEngine.js';
+import { validateFinancialCalculations } from './financialValidator.js';
+import { buildValidatedCharts, lockValidatedChartsIntoSections } from './chartBuilder.js';
+import { generateStrategicOptionsExhibit } from './strategicDecisionService.js';
 
 /**
- * Deduplicates retrieved citations and assigns 1-based citation IDs.
+ * Deduplicates retrieved citations and assigns 1-based citation IDs,
+ * preserving publication/data dates and verbatim evidence passages.
  */
 function buildCitationRegistry(rawCitations) {
   const seen = new Map();
@@ -25,19 +32,40 @@ function buildCitationRegistry(rawCitations) {
   for (const c of rawCitations) {
     if (!c || (!c.url && !c.title)) continue;
     const key = (c.url || c.title).toLowerCase().replace(/\/$/, '');
+    const passages = Array.isArray(c.evidencePassages) && c.evidencePassages.length > 0
+      ? c.evidencePassages
+      : c.snippet
+      ? [c.snippet]
+      : [];
+
     if (seen.has(key)) {
       const existing = seen.get(key);
       if (!existing.snippet && c.snippet) existing.snippet = c.snippet;
+      if (!existing.publicationDate && (c.publicationDate || c.date)) {
+        existing.publicationDate = c.publicationDate || c.date;
+        existing.date = existing.publicationDate;
+      }
+      if (!existing.dataDate && c.dataDate) existing.dataDate = c.dataDate;
+      for (const p of passages) {
+        if (p && !existing.evidencePassages.includes(p)) {
+          existing.evidencePassages.push(p);
+        }
+      }
       continue;
     }
+
+    const pubDate = c.publicationDate || c.date || '';
     const entry = {
       id: registry.length + 1,
       title: c.title || c.publisher || 'Source',
       url: c.url || '',
       publisher: c.publisher || 'Web Source',
-      date: c.date || '',
+      date: pubDate,
+      publicationDate: pubDate,
+      dataDate: c.dataDate || '',
       tier: c.tier || 'Web Research',
       snippet: c.snippet || '',
+      evidencePassages: [...passages],
     };
     seen.set(key, entry);
     registry.push(entry);
@@ -327,45 +355,38 @@ Annual Series ($B): ${JSON.stringify(secData.annualSeries)}
   const fullGroundedDossier = `${companyProfileBlock}\n\n${secContextBlock}\n${wikiBlock}\n=== CATEGORY & MARKET RESEARCH ===\n${specialistDossiers.join('\n\n')}\n\n${competitorDossierBlock}\n\n=== VERIFIED CITATION REGISTRY ===\n${citationsIndexText}`;
 
   // =========================================================================
-  // STAGE 2: QUANTITATIVE & STRUCTURED EXHIBIT ANCHORING
+  // STAGE 2: STRUCTURED EXTRACTION -> CALCULATION ENGINE -> VALIDATION -> CHARTS
   // =========================================================================
-  emit('structuring', 58, 'Anchoring audited financials, TAM/SAM/SOM math, and competitive scores...');
+  emit('structuring', 55, 'Extracting structured financial data (Revenue vs. Gross Bookings, EBITDA, TAM/SAM/SOM)...');
 
-  const quantSystem = `You are a McKinsey Quantitative Practice Lead. Extract ONLY grounded numerical facts, peer benchmarks, and structured exhibit inputs from the dossier.
-If exact private numbers are unavailable, provide conservative modeled ranges and tag them "(Est.)". Return ONLY valid JSON.`;
+  const structuredDataset = await extractStructuredFinancialDataset({
+    company,
+    type,
+    geography,
+    secData,
+    sources,
+    fullGroundedDossier,
+    competitorNames: competitorDossiers.map((c) => c.name),
+  });
 
-  const quantPrompt = `TARGET: "${company}" | FOCUS: "${type}" | REGION: "${geography}"
+  emit('structuring', 60, 'Running deterministic calculation engine & independent ratio/comparability validation...');
 
-${fullGroundedDossier}
+  const calculated = runCalculationEngine(structuredDataset, secData);
+  const financialValidation = validateFinancialCalculations(structuredDataset, calculated);
+  const validatedCharts = buildValidatedCharts(calculated, financialValidation);
 
-Extract a single JSON object with:
-{
-  "headlineMetrics": [ { "label": "string", "value": "string", "isEstimate": false, "citationId": 1 } ],
-  "financialTrend": { "unit": "$B or %", "series": [ { "label": "FY2022", "value": 81.5 } ] },
-  "marketSizing": {
-    "tam": { "value": "$XXB", "description": "Total addressable market definition" },
-    "sam": { "value": "$XXB", "description": "Serviceable addressable market" },
-    "som": { "value": "$XXB", "description": "Obtainable 3-5 yr target share" },
-    "cagr": "XX.X%",
-    "assumptions": ["explicit math assumption 1", "assumption 2"]
-  },
-  "competitorScores": {
-    "columns": ["Company", "Market Share / Scale", "Product Moat", "GTM Velocity", "Pricing Power", "Primary Differentiator"],
-    "rows": [
-      [ "${company}", { "label": "~XX%", "score": 5 }, { "label": "Strong", "score": 4 }, { "label": "High", "score": 4 }, { "label": "Premium", "score": 4 }, "Key edge..." ]
-    ]
-  },
-  "positioningPoints": [
-    { "name": "${company}", "x": 78, "y": 82, "highlight": true }
-  ]
-}`;
-
-  let quantAnchor = null;
-  try {
-    const qRes = await callUnifiedLLM(quantPrompt, quantSystem, { isJson: true, temperature: 0.15 });
-    quantAnchor = qRes.data;
-  } catch (err) {
-    console.warn(`[Agent Engine] Quant anchoring fallback: ${err.message}`);
+  if (financialValidation.blockedCalculations?.length > 0) {
+    emit(
+      'structuring',
+      64,
+      `Comparability Guard: ${financialValidation.blockedCalculations[0]}`
+    );
+  } else {
+    emit(
+      'structuring',
+      64,
+      `Financial validation ${financialValidation.status.toUpperCase()} (${financialValidation.passedCount}/${financialValidation.totalChecks} checks passed, ${calculated.calculationModels.length} calculation models).`
+    );
   }
 
   // =========================================================================
@@ -378,8 +399,9 @@ Produce an institutional Investment Committee & Board-grade Strategic Dossier on
 
 STRICT CONSULTING STANDARDS:
 1. SCQA + PYRAMID PRINCIPLE: Every section headline MUST be a sharp, quantified Action Title (a full-sentence assertion answering "So What?"). Never write generic titles like "Market Analysis" or "Competitors".
-2. GROUNDING & HONESTY: Ground every metric in the provided SEC EDGAR data and Specialist Web Research. Cite sources inline as [1], [2] matching the Verified Citation Registry, and list those integer IDs in each section's "citations" array. If a figure is modeled or estimated, explicitly label it "(Est.)". Never invent precision.
-3. MECE COVERAGE: No repetitive filler across sections. Every exhibit must advance the strategic decision.
+2. GROUNDING & HONESTY: Ground every metric in the provided SEC EDGAR data, VALIDATED QUANTITATIVE FACT SHEET, and Specialist Web Research. Cite sources inline as [1], [2] matching the Verified Citation Registry, and list those integer IDs in each section's "citations" array. If a figure is modeled or estimated, explicitly label it "(Est.)". Never invent precision.
+3. CONSUME VALIDATED NUMBERS ONLY: Do NOT independently calculate or invent chart numbers, waterfall totals, margins, CAGRs, or TAM/SAM/SOM figures. Consume the exact numbers from the VALIDATED QUANTITATIVE FACT SHEET. Never compare recognized Revenue against Gross Bookings/GMV to compute market share, and never present TAM as SOM.
+4. MECE COVERAGE: No repetitive filler across sections. Every exhibit must advance the strategic decision.
 
 ALLOWED SECTION SCHEMAS:
 1) "executive_summary" (MUST BE SECTION 1):
@@ -417,14 +439,29 @@ OUTPUT: Return ONLY a valid JSON object { "sections": [ ... ] }.`;
 
   const sharedContext = `COMPANY: "${company}" | FRAMEWORK: "${type}" | GEOGRAPHY: "${geography}"
 
-=== VERIFIED QUANTITATIVE ANCHORS ===
-${quantAnchor ? JSON.stringify(quantAnchor, null, 2) : 'Use figures directly from the dossier below.'}
+=== VALIDATED QUANTITATIVE FACT SHEET (CONSUMPTION-ONLY; DO NOT RECALCULATE) ===
+${validatedCharts.factSheetText || 'Use only directly retrieved figures below.'}
+
+=== VALIDATED CHART DATASETS ===
+${JSON.stringify(validatedCharts.charts, null, 2)}
 
 === GROUNDED DOSSIER & CITATIONS ===
 ${fullGroundedDossier}`;
 
   let rawSections = [];
   let modelUsed = 'multi-provider';
+  let strategicOptionsExhibit = null;
+
+  const strategicOptionsPromise = generateStrategicOptionsExhibit({
+    company,
+    type,
+    geography,
+    entityProfile,
+    fullGroundedDossier,
+    factSheetText: validatedCharts.factSheetText,
+    sources,
+    depth: normalizedDepth,
+  });
 
   if (normalizedDepth === 'quick') {
     const quickPrompt = `${sharedContext}
@@ -436,9 +473,13 @@ Generate 5 crisp sections:
 4. competitor_deep_dives (covering the retrieved competitors with pricing, positioning, SWOT & comparison vs ${company})
 5. gtm_expansion (or insight_cards).
 Return ONLY { "sections": [...] }.`;
-    const res = await callUnifiedLLM(quickPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 5800 });
+    const [res, stratRes] = await Promise.all([
+      callUnifiedLLM(quickPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 5800 }),
+      strategicOptionsPromise,
+    ]);
     rawSections = Array.isArray(res.data) ? res.data : res.data?.sections || [];
     modelUsed = res.modelUsed;
+    strategicOptionsExhibit = stratRes;
   } else {
     // Detailed mode: Split into 2 parallel batches tailored to either Small/Private or Public entities
     const batchAPrompt = entityProfile.isPrivateOrSmall
@@ -513,7 +554,14 @@ Return ONLY { "sections": [...] }.`;
       );
     }
 
-    const batchResults = await Promise.allSettled(synthJobs);
+    const [batchResults, stratSettled] = await Promise.all([
+      Promise.allSettled(synthJobs),
+      Promise.allSettled([strategicOptionsPromise]),
+    ]);
+
+    if (stratSettled[0]?.status === 'fulfilled' && stratSettled[0].value) {
+      strategicOptionsExhibit = stratSettled[0].value;
+    }
 
     emit('synthesis', 84, `Assembling ${batchResults.filter((r) => r.status === 'fulfilled').length}/${batchResults.length} parallel synthesis tracks...`);
 
@@ -536,59 +584,19 @@ Return ONLY { "sections": [...] }.`;
 
   let sections = validateAndNormalizeSections(rawSections);
 
-  // =========================================================================
-  // STAGE 4: FACT-CHECKER & CITATION AUDITOR CRITIC PASS
-  // =========================================================================
-  let auditStats = {
-    verifiedFactCount: sources.length * 2,
-    estimateCount: 0,
-    methodologyNote: `Synthesized from ${sources.length} retrieved sources${secData ? ' including SEC EDGAR 10-K filings' : ''}.`,
-  };
-
-  if (normalizedDepth === 'detailed') {
-    emit('audit', 90, 'Running Fact-Checker & Citation Auditor pass against retrieved sources...');
-    try {
-      const criticSystem = `You are a Principal Fact-Checker at a top consulting firm. Audit the draft JSON report against the verified sources and SEC EDGAR numbers.
-Count how many claims are directly backed by the provided SEC/retrieved snippets versus modeled estimates.
-Return ONLY a JSON object with this exact schema (do NOT rewrite or return sections):
-{
-  "verifiedFactCount": number,
-  "estimateCount": number,
-  "methodologyNote": "concise 1-2 sentence audit summary"
-}`;
-
-      const criticPrompt = `CITATIONS REGISTRY (1..${sources.length}):
-${citationsIndexText}
-
-SEC EDGAR SUMMARY:
-${secContextBlock}
-
-DRAFT SECTIONS SUMMARY:
-${JSON.stringify(sections.map((s, idx) => ({ index: idx, type: s.type, title: s.title, citations: s.citations, quickStats: s.quickStats, answer: s.answer, insight: s.insight })))}
-
-Audit and return ONLY { "verifiedFactCount", "estimateCount", "methodologyNote" }.`;
-
-      const criticRes = await callUnifiedLLM(criticPrompt, criticSystem, {
-        isJson: true,
-        temperature: 0.1,
-        maxTokens: 800,
-      });
-
-      if (typeof criticRes.data?.verifiedFactCount === 'number') {
-        auditStats.verifiedFactCount = criticRes.data.verifiedFactCount;
-      }
-      if (typeof criticRes.data?.estimateCount === 'number') {
-        auditStats.estimateCount = criticRes.data.estimateCount;
-      }
-      if (criticRes.data?.methodologyNote) {
-        auditStats.methodologyNote = criticRes.data.methodologyNote;
-      }
-    } catch (err) {
-      console.warn(`[Agent Engine] Critic audit skipped cleanly: ${err.message}`);
+  if (strategicOptionsExhibit) {
+    const insightIdx = sections.findIndex((s) => s.type === 'insight_cards');
+    if (insightIdx !== -1) {
+      sections.splice(insightIdx, 0, strategicOptionsExhibit);
+    } else {
+      sections.push(strategicOptionsExhibit);
     }
   }
 
-  // Filter out invalid citation IDs that don't exist in sources
+  // Lock validated deterministic chart datasets into sections so LLM cannot alter chart math
+  sections = lockValidatedChartsIntoSections(sections, validatedCharts);
+
+  // Filter out invalid citation IDs that don't exist in sources BEFORE verification
   const maxSourceId = sources.length;
   sections = sections.map((sec) => ({
     ...sec,
@@ -597,29 +605,84 @@ Audit and return ONLY { "verifiedFactCount", "estimateCount", "methodologyNote" 
       : [],
   }));
 
+  // =========================================================================
+  // STAGE 4: CLAIM EXTRACTION, SOURCE VERIFICATION & CONTRADICTION DETECTION
+  // =========================================================================
+  emit('audit', 90, 'Extracting material claims, verifying source passages & checking contradictions...');
+
+  let verificationResult = {
+    claims: [],
+    contradictions: [],
+    stats: {
+      totalClaims: 0,
+      verifiedCount: 0,
+      partiallySupportedCount: 0,
+      estimatedCount: 0,
+      disputedCount: 0,
+      unsupportedCount: 0,
+      contradictionCount: 0,
+    },
+  };
+
+  try {
+    verificationResult = await verifyReportClaims({
+      sections,
+      sources,
+      depth: normalizedDepth,
+      calculationModels: calculated.calculationModels,
+      onProgress: (msg) => emit('audit', 94, msg),
+    });
+  } catch (err) {
+    console.warn(`[Agent Engine] Claim verification pass fallback: ${err.message}`);
+  }
+
+  const { claims, contradictions, stats } = verificationResult;
   const primaryFilingCount = sources.filter((s) => s.tier === 'Primary Filing').length;
+
+  const verifiedWeight = stats.verifiedCount + stats.partiallySupportedCount * 0.55;
+  const verifiableDenominator = Math.max(1, stats.totalClaims - stats.estimatedCount);
+  const verificationRatio = stats.totalClaims > 0 ? verifiedWeight / verifiableDenominator : 0.7;
+
   const rawScore = Math.min(
     98,
     Math.max(
-      45,
-      50 +
-        Math.min(sources.length, 15) * 2.2 +
-        primaryFilingCount * 8 -
-        Math.min(auditStats.estimateCount, 10) * 1.5
+      35,
+      45 +
+        verificationRatio * 35 +
+        Math.min(sources.length, 12) * 1.2 +
+        primaryFilingCount * 4 -
+        stats.unsupportedCount * 2.5 -
+        stats.disputedCount * 3
     )
   );
+
+  const methodologyNote =
+    stats.totalClaims > 0
+      ? `Audited ${stats.totalClaims} material claims across ${sources.length} retrieved sources: ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates/assumptions, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported.`
+      : `Synthesized from ${sources.length} retrieved sources${secData ? ' including SEC EDGAR 10-K filings' : ''}.`;
 
   const credibility = CredibilitySchema.parse({
     score: Math.round(rawScore),
     sourceCount: sources.length,
     primaryFilingCount,
-    verifiedFactCount: auditStats.verifiedFactCount,
-    estimateCount: auditStats.estimateCount,
-    methodologyNote: auditStats.methodologyNote,
+    verifiedFactCount: stats.verifiedCount + stats.partiallySupportedCount,
+    estimateCount: stats.estimatedCount,
+    methodologyNote,
+    totalClaims: stats.totalClaims,
+    verifiedCount: stats.verifiedCount,
+    partiallySupportedCount: stats.partiallySupportedCount,
+    estimatedCount: stats.estimatedCount,
+    disputedCount: stats.disputedCount,
+    unsupportedCount: stats.unsupportedCount,
+    contradictionCount: stats.contradictionCount,
   });
 
   const reportId = generateReportId(company);
-  emit('complete', 100, `Institutional dossier ready (${sections.length} exhibits, ${sources.length} verified sources).`);
+  emit(
+    'complete',
+    100,
+    `Institutional dossier ready (${sections.length} exhibits, ${stats.totalClaims} audited claims, ${sources.length} sources).`
+  );
 
   return {
     reportId,
@@ -634,6 +697,10 @@ Audit and return ONLY { "verifiedFactCount", "estimateCount", "methodologyNote" 
     },
     sections,
     sources,
+    claims,
+    contradictions,
+    calculationModels: calculated.calculationModels,
+    financialValidation,
     credibility,
   };
 };

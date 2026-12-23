@@ -271,6 +271,25 @@ function renderSectionHtmlForWord(sec, idx, chartImg) {
     bodyHtml += `<table style="width:100%;border-collapse:separate;border-spacing:8px;"><tr>${(sec.scenarios || []).map((sc) => `<td style="vertical-align:top;padding:10px;border:1px solid #e5e7eb;background:#fcfbf9;"><strong>${escapeHtml(sc.name)}</strong> (${escapeHtml(sc.probability)})<div style="font-size:9.5pt;color:#0b253a;margin:4px 0;"><strong>${escapeHtml(sc.financialOutcome)}</strong></div><ul style="font-size:9pt;margin-left:16px;">${(sc.keyDrivers || []).map((kd) => `<li>${escapeHtml(kd)}</li>`).join('')}</ul></td>`).join('')}</tr></table>`;
   } else if (sec.type === 'opportunities_risks') {
     bodyHtml += `<table style="width:100%;border-collapse:separate;border-spacing:8px;"><tr><td style="width:50%;vertical-align:top;padding:10px;border:1px solid #e5e7eb;"><strong style="color:#8c7233;">OPPORTUNITIES</strong><ul style="font-size:9.5pt;margin-left:16px;">${(sec.opportunities || []).map((o) => `<li><strong>${escapeHtml(o.title)}</strong>: ${escapeHtml(o.description)}</li>`).join('')}</ul></td><td style="width:50%;vertical-align:top;padding:10px;border:1px solid #fecaca;"><strong style="color:#b91c1c;">RISKS</strong><ul style="font-size:9.5pt;margin-left:16px;">${(sec.risks || []).map((r) => `<li><strong>${escapeHtml(r.title)}</strong>: ${escapeHtml(r.description)}</li>`).join('')}</ul></td></tr></table>`;
+  } else if (sec.type === 'strategic_options') {
+    for (const d of sec.decisions || []) {
+      bodyHtml += `
+        <div style="margin-bottom:14px;border:1px solid #0b253a;padding:12px;">
+          <div style="background:#0b253a;color:#ffffff;padding:10px;margin-bottom:10px;">
+            <div style="font-size:8pt;color:#c8a84b;font-weight:bold;text-transform:uppercase;">Recommended Strategy · ${escapeHtml(d.decisionTitle)}</div>
+            <div style="font-family:Georgia,serif;font-size:13pt;margin-top:2px;">${escapeHtml(d.recommendedOptionName)}</div>
+            <div style="font-size:9.5pt;color:#e5e7eb;margin-top:6px;">${escapeHtml(d.recommendationRationale)}</div>
+          </div>
+          <table style="width:100%;border-collapse:collapse;font-size:8.5pt;margin-bottom:8px;">
+            <thead><tr style="background:#f3f4f6;"><th style="padding:6px;text-align:left;">Option</th><th style="padding:6px;text-align:left;">Impact / Feas.</th><th style="padding:6px;text-align:left;">Upside</th><th style="padding:6px;text-align:left;">Cost &amp; Opp. Cost</th><th style="padding:6px;text-align:left;">Risks &amp; Verdict</th></tr></thead>
+            <tbody>${(d.alternatives || []).map((a) => `<tr style="border-bottom:1px solid #e5e7eb;${a.recommended ? 'background:#fdfaf3;' : ''}"><td style="padding:6px;font-weight:bold;">${escapeHtml(a.optionName)}${a.recommended ? ' (Recommended)' : ''}</td><td style="padding:6px;">${a.impactScore}/10 · ${a.feasibilityScore}/10</td><td style="padding:6px;">${escapeHtml(a.upside)}</td><td style="padding:6px;">${escapeHtml(a.costAndInvestment)}<br/><em>Opp: ${escapeHtml(a.opportunityCost)}</em></td><td style="padding:6px;">${escapeHtml((a.keyRisksAndDependencies || []).join('; '))}<br/><strong>${escapeHtml(a.verdict)}</strong></td></tr>`).join('')}</tbody>
+          </table>
+          <p style="font-size:9pt;"><strong>Supporting Assumptions:</strong> ${escapeHtml((d.supportingAssumptions || []).join('; '))}</p>
+          <p style="font-size:9pt;"><strong>What Would Change Recommendation:</strong> ${escapeHtml((d.reversalTriggers || []).join('; '))}</p>
+          <p style="font-size:9pt;"><strong>Execution Sequence:</strong> ${(d.executionSequence || []).map((st) => `${escapeHtml(st.phase)} (${escapeHtml(st.timeframe)}): ${escapeHtml(st.action)}`).join(' → ')}</p>
+          <p style="font-size:9pt;"><strong>Success KPIs:</strong> ${(d.expectedOutcomesAndKpis || []).map((k) => `${escapeHtml(k.kpi)}: ${escapeHtml(k.target)} (${escapeHtml(k.timeframe)})`).join(' | ')}</p>
+        </div>`;
+    }
   } else if (sec.type === 'insight_cards') {
     bodyHtml += `<table style="width:100%;border-collapse:separate;border-spacing:8px;"><tr>${(sec.cards || []).map((c) => `<td style="vertical-align:top;padding:12px;background:${c.highlighted ? '#c8a84b' : '#fcfbf9'};color:${c.highlighted ? '#ffffff' : '#0b253a'};border:1px solid #e5e7eb;"><strong>${escapeHtml(c.title)}</strong><p style="font-size:9.5pt;margin-top:4px;">${escapeHtml(c.description)}</p></td>`).join('')}</tr></table>`;
   } else {
@@ -298,23 +317,52 @@ export async function exportReportAsWord({ report, company, type, geography, rep
   const credNote =
     typeof report?.credibility === 'object' ? report.credibility.methodologyNote : '';
 
-  const sourcesHtml = (report?.sources || []).length
-    ? `<div style="margin-top:28px;border-top:2px solid #0b253a;padding-top:12px;">
-        <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;">Verified Sources &amp; Citation Registry</h2>
-        <p style="font-size:9.5pt;color:#4b5563;">Confidence Score: <strong>${credScore}%</strong> — ${escapeHtml(credNote)}</p>
-        <table style="width:100%;border-collapse:collapse;font-size:9pt;">
-          <thead><tr style="background:#f3f4f6;"><th style="padding:6px;text-align:left;">ID</th><th style="padding:6px;text-align:left;">Source</th><th style="padding:6px;text-align:left;">Tier</th><th style="padding:6px;text-align:left;">URL</th></tr></thead>
+  const claimsHtml = (report?.claims || []).length
+    ? `<div style="margin-top:24px;border-top:2px solid #0b253a;padding-top:12px;">
+        <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;">Claim Verification &amp; Evidence Audit (${report.claims.length})</h2>
+        <table style="width:100%;border-collapse:collapse;font-size:8.5pt;">
+          <thead>
+            <tr style="background:#f3f4f6;">
+              <th style="padding:6px;text-align:left;">Claim</th>
+              <th style="padding:6px;text-align:left;">Confidence</th>
+              <th style="padding:6px;text-align:left;">Source</th>
+              <th style="padding:6px;text-align:left;">Exact Evidence &amp; Explanation</th>
+            </tr>
+          </thead>
           <tbody>
-            ${(report?.sources || [])
+            ${report.claims
               .map(
-                (s) =>
-                  `<tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:6px;font-weight:bold;color:#8c7233;">[${s.id}]</td><td style="padding:6px;">${escapeHtml(s.title)} (${escapeHtml(s.publisher)})</td><td style="padding:6px;">${escapeHtml(s.tier)}</td><td style="padding:6px;word-break:break-all;">${escapeHtml(s.url)}</td></tr>`
+                (c) =>
+                  `<tr style="border-bottom:1px solid #e5e7eb;">
+                    <td style="padding:6px;vertical-align:top;">${escapeHtml(c.claimText)}</td>
+                    <td style="padding:6px;vertical-align:top;font-weight:bold;">${escapeHtml(String(c.confidence || '').replace(/_/g, ' ').toUpperCase())}</td>
+                    <td style="padding:6px;vertical-align:top;">${c.sourceId ? `[${c.sourceId}]` : 'None'}${c.dataDate ? ` (${escapeHtml(c.dataDate)})` : ''}</td>
+                    <td style="padding:6px;vertical-align:top;"><em>${escapeHtml(c.exactEvidence)}</em><br/>${escapeHtml(c.explanation)}</td>
+                  </tr>`
               )
               .join('')}
           </tbody>
         </table>
       </div>`
     : '';
+
+  const sourcesHtml = (report?.sources || []).length
+    ? `<div style="margin-top:28px;border-top:2px solid #0b253a;padding-top:12px;">
+        <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;">Verified Sources &amp; Citation Registry</h2>
+        <p style="font-size:9.5pt;color:#4b5563;">Confidence Score: <strong>${credScore}%</strong> — ${escapeHtml(credNote)}</p>
+        <table style="width:100%;border-collapse:collapse;font-size:9pt;">
+          <thead><tr style="background:#f3f4f6;"><th style="padding:6px;text-align:left;">ID</th><th style="padding:6px;text-align:left;">Source</th><th style="padding:6px;text-align:left;">Dates</th><th style="padding:6px;text-align:left;">Tier</th><th style="padding:6px;text-align:left;">URL</th></tr></thead>
+          <tbody>
+            ${(report?.sources || [])
+              .map(
+                (s) =>
+                  `<tr style="border-bottom:1px solid #e5e7eb;"><td style="padding:6px;font-weight:bold;color:#8c7233;">[${s.id}]</td><td style="padding:6px;">${escapeHtml(s.title)} (${escapeHtml(s.publisher)})</td><td style="padding:6px;">Pub: ${escapeHtml(s.publicationDate || s.date || 'N/A')}<br/>Data: ${escapeHtml(s.dataDate || 'N/A')}</td><td style="padding:6px;">${escapeHtml(s.tier)}</td><td style="padding:6px;word-break:break-all;">${escapeHtml(s.url)}</td></tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>${claimsHtml}`
+    : claimsHtml;
 
   const exportTitle = buildExportFileName(company, type);
 

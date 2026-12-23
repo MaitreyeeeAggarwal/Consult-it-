@@ -11,10 +11,72 @@ export const SourceSchema = z.object({
   url: z.string().optional().default(''),
   publisher: z.string().optional().default('Web Source'),
   date: z.string().optional().default(''),
+  publicationDate: z.string().optional().default(''),
+  dataDate: z.string().optional().default(''),
   tier: z
     .enum(['Primary Filing', 'Company Website', 'Industry Report', 'News', 'Reference', 'Web Research', 'Estimate'])
     .catch('Web Research'),
   snippet: z.string().optional().default(''),
+  evidencePassages: z.array(z.string()).optional().default([]),
+});
+
+export const ClaimConfidenceEnum = z.enum([
+  'verified',
+  'partially_supported',
+  'estimated',
+  'disputed',
+  'unsupported',
+]);
+
+export const VerificationStatusEnum = z.enum([
+  'supported',
+  'partially_supported',
+  'contradicted',
+  'estimate_or_assumption',
+  'unverified',
+]);
+
+export const ClaimSchema = z.object({
+  id: z.string().min(1),
+  sectionIndex: z.number().int().nonnegative(),
+  sectionTitle: z.string().optional().default(''),
+  claimText: z.string().min(1),
+  claimType: z.enum(['numerical', 'factual', 'estimate', 'assumption']).catch('factual'),
+  sourceId: z.number().int().positive().nullable().default(null),
+  supportingSourceIds: z.array(z.number().int().positive()).optional().default([]),
+  evidenceType: z.enum(['passage', 'table', 'data_point', 'none']).catch('passage'),
+  exactEvidence: z.string().optional().default(''),
+  dataDate: z.string().optional().default(''),
+  verificationStatus: VerificationStatusEnum.catch('unverified'),
+  confidence: ClaimConfidenceEnum.catch('unsupported'),
+  explanation: z.string().optional().default(''),
+  calculationModelId: z.string().optional().default(''),
+  contradiction: z
+    .object({
+      detected: z.boolean().default(false),
+      conflictingSourceId: z.number().int().positive().nullable().optional().default(null),
+      conflictingPassage: z.string().optional().default(''),
+      summary: z.string().optional().default(''),
+    })
+    .optional(),
+});
+
+export const ContradictionSchema = z.object({
+  id: z.string().min(1),
+  topic: z.string().min(1),
+  claimIds: z.array(z.string()).optional().default([]),
+  sourceA: z.object({
+    sourceId: z.number().int().positive(),
+    claimOrValue: z.string().optional().default(''),
+    passage: z.string().optional().default(''),
+  }),
+  sourceB: z.object({
+    sourceId: z.number().int().positive(),
+    claimOrValue: z.string().optional().default(''),
+    passage: z.string().optional().default(''),
+  }),
+  severity: z.enum(['high', 'medium', 'low']).catch('medium'),
+  resolutionNote: z.string().optional().default(''),
 });
 
 const CitationIdsSchema = z.array(z.number().int().positive()).optional().default([]);
@@ -424,6 +486,80 @@ const GtmExpansionSchema = z
   })
   .passthrough();
 
+const StrategicAlternativeSchema = z.object({
+  optionName: z.string(),
+  evaluationFocus: z.string().optional().default(''),
+  summary: z.string().optional().default(''),
+  recommended: z.boolean().optional().default(false),
+  impactScore: CoercedNumber.transform((n) => Math.max(1, Math.min(10, Math.round(Number.isFinite(n) ? n : 5)))),
+  feasibilityScore: CoercedNumber.transform((n) => Math.max(1, Math.min(10, Math.round(Number.isFinite(n) ? n : 5)))),
+  upside: z.string().optional().default(''),
+  costAndInvestment: z.string().optional().default(''),
+  netBenefitAssessment: z.string().optional().default(''),
+  keyRisksAndDependencies: z.array(z.string()).optional().default([]),
+  opportunityCost: z.string().optional().default(''),
+  verdict: z.string().optional().default(''),
+});
+
+const StrategicDecisionSchema = z.object({
+  id: z.string().optional().default('decision-1'),
+  decisionTitle: z.string(),
+  opportunitySummary: z.string().optional().default(''),
+  recommendedOptionName: z.string().optional().default(''),
+  recommendationRationale: z.string().optional().default(''),
+  supportingAssumptions: z.array(z.string()).optional().default([]),
+  reversalTriggers: z.array(z.string()).optional().default([]),
+  alternatives: z.array(StrategicAlternativeSchema).optional().default([]),
+  executionSequence: z
+    .array(
+      z.object({
+        phase: z.string(),
+        timeframe: z.string().optional().default(''),
+        action: z.string(),
+        owner: z.string().optional().default('Leadership'),
+        dependencies: z.array(z.string()).optional().default([]),
+        gateCriteria: z.string().optional().default(''),
+      })
+    )
+    .optional()
+    .default([]),
+  expectedOutcomesAndKpis: z
+    .array(
+      z.object({
+        kpi: z.string(),
+        baseline: z.string().optional().default('Current baseline'),
+        target: z.string(),
+        timeframe: z.string().optional().default('12 months'),
+        measurementMethod: z.string().optional().default('Quarterly tracking'),
+      })
+    )
+    .optional()
+    .default([]),
+  citationIds: CitationIdsSchema,
+});
+
+export const StrategicOptionsSchema = z
+  .object({
+    type: z.literal('strategic_options'),
+    title: z.string(),
+    opportunitiesIdentified: z
+      .array(
+        z.object({
+          id: z.string().optional().default('opp-1'),
+          opportunity: z.string(),
+          evidenceSummary: z.string().optional().default(''),
+          urgency: z.enum(['Immediate', 'High', 'Medium']).catch('High'),
+          citationIds: CitationIdsSchema,
+        })
+      )
+      .optional()
+      .default([]),
+    decisions: z.array(StrategicDecisionSchema).optional().default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
 const TextSectionSchema = z
   .object({
     type: z.literal('text_section'),
@@ -450,11 +586,46 @@ export const SectionSchema = z.discriminatedUnion('type', [
   CompetitorDeepDivesSchema,
   ContentPlanSchema,
   GtmExpansionSchema,
+  StrategicOptionsSchema,
   StatHighlightSchema,
   TextSectionSchema,
 ]);
 
 export const SectionsArraySchema = z.array(SectionSchema).min(1);
+
+export const CalculationModelSchema = z.object({
+  id: z.string().min(1),
+  metric: z.string().min(1),
+  label: z.string().optional().default(''),
+  formula: z.string().min(1),
+  inputs: z.record(z.string(), z.any()).optional().default({}),
+  result: z.union([z.string(), z.number()]).transform(String),
+  unit: z.string().optional().default(''),
+  period: z.string().optional().default(''),
+  sourceIds: z.array(z.number().int().positive()).optional().default([]),
+  validated: z.boolean().optional().default(true),
+});
+
+export const FinancialValidationCheckSchema = z.object({
+  id: z.string().min(1),
+  category: z.enum(['comparability', 'sizing', 'currency_period', 'ratios', 'projections', 'reconciliation']).catch('ratios'),
+  name: z.string().min(1),
+  status: z.enum(['passed', 'warning', 'failed']).catch('passed'),
+  detail: z.string().optional().default(''),
+  formula: z.string().optional().default(''),
+});
+
+export const FinancialValidationSchema = z.object({
+  status: z.enum(['passed', 'passed_with_warnings', 'failed']).catch('passed'),
+  baseCurrency: z.string().optional().default('USD'),
+  totalChecks: z.number().int().nonnegative().default(0),
+  passedCount: z.number().int().nonnegative().default(0),
+  warningCount: z.number().int().nonnegative().default(0),
+  failedCount: z.number().int().nonnegative().default(0),
+  checks: z.array(FinancialValidationCheckSchema).optional().default([]),
+  warnings: z.array(z.string()).optional().default([]),
+  blockedCalculations: z.array(z.string()).optional().default([]),
+});
 
 export const CredibilitySchema = z.object({
   score: z.number().min(0).max(100),
@@ -463,6 +634,13 @@ export const CredibilitySchema = z.object({
   verifiedFactCount: z.number().int().nonnegative(),
   estimateCount: z.number().int().nonnegative(),
   methodologyNote: z.string(),
+  totalClaims: z.number().int().nonnegative().optional().default(0),
+  verifiedCount: z.number().int().nonnegative().optional().default(0),
+  partiallySupportedCount: z.number().int().nonnegative().optional().default(0),
+  estimatedCount: z.number().int().nonnegative().optional().default(0),
+  disputedCount: z.number().int().nonnegative().optional().default(0),
+  unsupportedCount: z.number().int().nonnegative().optional().default(0),
+  contradictionCount: z.number().int().nonnegative().optional().default(0),
 });
 
 /**

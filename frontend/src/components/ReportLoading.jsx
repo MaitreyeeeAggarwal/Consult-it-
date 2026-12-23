@@ -92,8 +92,8 @@ export default function ReportLoading({ company, depth = 'detailed', streamStatu
                 )}
               </div>
               <div className="step-content">
-                <h4 className="step-title">Anchoring financials &amp; competitive moats</h4>
-                <p className="step-desc">Triangulating TAM/SAM/SOM, 7 Powers scores, and unit economics.</p>
+                <h4 className="step-title">Running calculation engine &amp; financial validation</h4>
+                <p className="step-desc">Structuring Revenue/GMV/EBITDA, validating TAM/SAM/SOM, ratios &amp; deterministic chart datasets.</p>
               </div>
             </div>
 

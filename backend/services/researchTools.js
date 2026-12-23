@@ -58,18 +58,29 @@ export async function fetchGoogleNewsRss(query, maxResults = 6, geography = '') 
       const title = decodeXmlEntities((block.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
       const link = decodeXmlEntities((block.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || '');
       const pubDate = decodeXmlEntities((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || '');
+      const rawDesc = decodeXmlEntities((block.match(/<description>([\s\S]*?)<\/description>/) || [])[1] || '');
+      const cleanDesc = stripHtmlToText(rawDesc).slice(0, 420);
       const sourceMatch = block.match(/<source[^>]*url="([^"]*)"[^>]*>([\s\S]*?)<\/source>/);
       const publisher = sourceMatch ? decodeXmlEntities(sourceMatch[2]) : 'Google News';
       const sourceDomainUrl = sourceMatch?.[1] || '';
 
       if (!title || !link) continue;
+      const isoPubDate = pubDate ? new Date(pubDate).toISOString().slice(0, 10) : '';
+      const yearMatch = `${title} ${cleanDesc}`.match(/\b(20\d{2}|FY\d{2,4})\b/i);
+      const snippet = cleanDesc && cleanDesc.toLowerCase() !== title.toLowerCase()
+        ? `${title} — ${cleanDesc}`
+        : `${title} (${publisher}${pubDate ? `, ${pubDate.slice(0, 16)}` : ''})`;
+
       items.push({
         title,
         url: link,
         publisher,
-        date: pubDate ? new Date(pubDate).toISOString().slice(0, 10) : '',
+        date: isoPubDate,
+        publicationDate: isoPubDate,
+        dataDate: yearMatch ? yearMatch[1].toUpperCase() : isoPubDate.slice(0, 7),
         tier: classifySourceTier(sourceDomainUrl || publisher, title),
-        snippet: `${title} (${publisher}${pubDate ? `, ${pubDate.slice(0, 16)}` : ''})`,
+        snippet,
+        evidencePassages: [snippet],
       });
     }
     return items;
@@ -187,7 +198,7 @@ function extractAnnualSeries(facts, tagCandidates, limit = 5) {
           : 365;
       if (spanDays < 300) continue;
       if (!existing || item.filed > existing.filed) {
-        byYear.set(year, { year, value: item.val, filed: item.filed, accn: item.accn });
+        byYear.set(year, { year, value: item.val, filed: item.filed, end: item.end, accn: item.accn });
       }
     }
     const sorted = Array.from(byYear.values()).sort((a, b) => a.year.localeCompare(b.year));
@@ -248,10 +259,24 @@ export async function fetchSecEdgarFinancials(companyName) {
       'SalesRevenueNet',
       'RevenueFromContractWithCustomerIncludingAssessedTax',
     ]);
+    const costOfRevenue = extractAnnualSeries(facts, [
+      'CostOfRevenue',
+      'CostOfGoodsAndServicesSold',
+      'CostOfGoodsSold',
+    ]);
     const grossProfit = extractAnnualSeries(facts, ['GrossProfit']);
     const operatingIncome = extractAnnualSeries(facts, ['OperatingIncomeLoss']);
     const netIncome = extractAnnualSeries(facts, ['NetIncomeLoss']);
     const rnd = extractAnnualSeries(facts, ['ResearchAndDevelopmentExpense']);
+    const sga = extractAnnualSeries(facts, [
+      'SellingGeneralAndAdministrativeExpense',
+      'GeneralAndAdministrativeExpense',
+    ]);
+    const depreciationAmortization = extractAnnualSeries(facts, [
+      'DepreciationDepletionAndAmortization',
+      'DepreciationAndAmortization',
+      'Depreciation',
+    ]);
     const cash = extractAnnualSeries(facts, [
       'CashAndCashEquivalentsAtCarryingValue',
       'CashCashEquivalentsAndShortTermInvestments',
@@ -266,13 +291,45 @@ export async function fetchSecEdgarFinancials(companyName) {
         ? (((latestRev.value - prevRev.value) / prevRev.value) * 100).toFixed(1)
         : null;
 
+    const latestCost = costOfRevenue.find((c) => c.year === latestRev?.year) || costOfRevenue[costOfRevenue.length - 1];
     const latestGP = grossProfit.find((g) => g.year === latestRev?.year) || grossProfit[grossProfit.length - 1];
     const latestOp = operatingIncome.find((o) => o.year === latestRev?.year) || operatingIncome[operatingIncome.length - 1];
     const latestNet = netIncome.find((n) => n.year === latestRev?.year) || netIncome[netIncome.length - 1];
     const latestCash = cash[cash.length - 1];
-    const latestRnd = rnd[rnd.length - 1];
+    const latestRnd = rnd.find((r) => r.year === latestRev?.year) || rnd[rnd.length - 1];
+    const latestSga = sga.find((s) => s.year === latestRev?.year) || sga[sga.length - 1];
+    const latestDA = depreciationAmortization.find((d) => d.year === latestRev?.year) || depreciationAmortization[depreciationAmortization.length - 1];
 
     const secUrl = `https://www.sec.gov/edgar/browse/?CIK=${cik}`;
+    const filingDate = latestRev?.filed || latestNet?.filed || '';
+    const periodEndDate = latestRev?.end || latestNet?.end || (latestRev?.year ? `FY${latestRev.year}` : '');
+
+    const revSeriesText = revenues
+      .map((r) => `FY${r.year} (ended ${r.end}): ${formatUsdCompact(r.value)}`)
+      .join(' | ');
+    const opSeriesText = operatingIncome
+      .map((o) => `FY${o.year}: ${formatUsdCompact(o.value)}`)
+      .join(' | ');
+    const netSeriesText = netIncome
+      .map((n) => `FY${n.year}: ${formatUsdCompact(n.value)}`)
+      .join(' | ');
+
+    const secPassages = [
+      `Entity: ${match.title} (${match.ticker}, CIK ${cik}) | Form 10-K XBRL filed ${filingDate || 'N/A'} | Latest fiscal period ended ${periodEndDate || 'N/A'}.`,
+      revenues.length ? `Annual Revenue (GAAP 10-K): ${revSeriesText}${yoyGrowth ? ` | YoY Growth (FY${latestRev.year} vs FY${prevRev.year}): ${yoyGrowth}%` : ''}.` : '',
+      latestGP && latestRev?.value
+        ? `Gross Profit (FY${latestGP.year}): ${formatUsdCompact(latestGP.value)} (Gross Margin: ${((latestGP.value / latestRev.value) * 100).toFixed(1)}%).`
+        : '',
+      operatingIncome.length
+        ? `Operating Income (GAAP 10-K): ${opSeriesText}${latestOp && latestRev?.value ? ` | FY${latestOp.year} Operating Margin: ${((latestOp.value / latestRev.value) * 100).toFixed(1)}%` : ''}.`
+        : '',
+      netIncome.length ? `Net Income (GAAP 10-K): ${netSeriesText}.` : '',
+      latestRnd ? `R&D Expense (FY${latestRnd.year}): ${formatUsdCompact(latestRnd.value)}.` : '',
+      latestSga ? `SG&A Expense (FY${latestSga.year}): ${formatUsdCompact(latestSga.value)}.` : '',
+      latestCost ? `Cost of Revenue (FY${latestCost.year}): ${formatUsdCompact(latestCost.value)}.` : '',
+      latestDA ? `Depreciation & Amortization (FY${latestDA.year}): ${formatUsdCompact(latestDA.value)}.` : '',
+      latestCash ? `Cash & Cash Equivalents (FY${latestCash.year}): ${formatUsdCompact(latestCash.value)}.` : '',
+    ].filter(Boolean);
 
     return {
       entityName: match.title,
@@ -293,6 +350,7 @@ export async function fetchSecEdgarFinancials(companyName) {
             : null,
         netIncome: latestNet ? `${formatUsdCompact(latestNet.value)} (FY${latestNet.year})` : null,
         rndSpend: latestRnd ? `${formatUsdCompact(latestRnd.value)} (FY${latestRnd.year})` : null,
+        sgaSpend: latestSga ? `${formatUsdCompact(latestSga.value)} (FY${latestSga.year})` : null,
         cash: latestCash ? `${formatUsdCompact(latestCash.value)} (FY${latestCash.year})` : null,
       },
       annualSeries: {
@@ -300,13 +358,27 @@ export async function fetchSecEdgarFinancials(companyName) {
         operatingIncome: operatingIncome.map((o) => ({ year: o.year, valueBillions: Number((o.value / 1e9).toFixed(2)) })),
         netIncome: netIncome.map((n) => ({ year: n.year, valueBillions: Number((n.value / 1e9).toFixed(2)) })),
       },
+      rawAnnualSeries: {
+        revenues,
+        costOfRevenue,
+        grossProfit,
+        operatingIncome,
+        netIncome,
+        rnd,
+        sga,
+        depreciationAmortization,
+        cash,
+      },
       source: {
         title: `${match.title} (${match.ticker}) — SEC EDGAR 10-K XBRL Filings`,
         url: secUrl,
         publisher: 'U.S. SEC EDGAR',
-        date: latestRev?.filed || new Date().toISOString().slice(0, 10),
+        date: filingDate,
+        publicationDate: filingDate,
+        dataDate: periodEndDate ? `FY${latestRev?.year || latestNet?.year} (ended ${periodEndDate})` : '',
         tier: 'Primary Filing',
-        snippet: `Audited 10-K GAAP filings for ${match.title} (CIK ${cik}).`,
+        snippet: secPassages.slice(0, 3).join(' '),
+        evidencePassages: secPassages,
       },
     };
   } catch (err) {
@@ -343,16 +415,21 @@ export async function fetchWikipediaSummary(companyName) {
     const sumData = await sumRes.json();
     const pageUrl = sumData?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(topTitle)}`;
 
+    const wikiDate = sumData.timestamp?.slice(0, 10) || '';
+    const extractText = sumData.extract || '';
     return {
       title: sumData.title,
-      extract: sumData.extract,
+      extract: extractText,
       source: {
         title: `${sumData.title} — Wikipedia Company Profile`,
         url: pageUrl,
         publisher: 'Wikipedia',
-        date: sumData.timestamp?.slice(0, 10) || new Date().toISOString().slice(0, 10),
+        date: wikiDate,
+        publicationDate: wikiDate,
+        dataDate: wikiDate,
         tier: 'Reference',
-        snippet: sumData.extract?.slice(0, 300) || '',
+        snippet: extractText.slice(0, 650),
+        evidencePassages: extractText ? [extractText.slice(0, 1200)] : [],
       },
     };
   } catch {
@@ -391,14 +468,23 @@ export async function webGroundedSearch(query, { maxResults = 5, systemPrompt, g
       if (pRes.ok) {
         const pj = await pRes.json();
         const text = pj?.choices?.[0]?.message?.content || '';
-        const citations = (pj?.citations || []).map((url) => ({
-          title: extractDomain(url),
-          url,
-          publisher: extractDomain(url),
-          date: '',
-          tier: classifySourceTier(url),
-          snippet: '',
-        }));
+        const searchResults = Array.isArray(pj?.search_results) ? pj.search_results : [];
+        const citations = (pj?.citations || []).map((url, idx) => {
+          const sr = searchResults[idx] || searchResults.find((r) => r?.url === url);
+          const snip = (sr?.snippet || '').slice(0, 650);
+          const pubDate = sr?.date ? String(sr.date).slice(0, 10) : '';
+          return {
+            title: sr?.title || extractDomain(url),
+            url,
+            publisher: extractDomain(url),
+            date: pubDate,
+            publicationDate: pubDate,
+            dataDate: pubDate.slice(0, 7),
+            tier: classifySourceTier(url, sr?.title || ''),
+            snippet: snip,
+            evidencePassages: snip ? [snip] : [],
+          };
+        });
         if (text) return { text, citations, provider: 'perplexity:sonar-pro' };
       }
     } catch (err) {
@@ -475,13 +561,18 @@ export async function webGroundedSearch(query, { maxResults = 5, systemPrompt, g
           .filter((a) => a?.type === 'url_citation' && a?.url_citation?.url)
           .map((a) => {
             const c = a.url_citation;
+            const content = (c.content || '').slice(0, 650);
+            const yearMatch = `${c.title || ''} ${content}`.match(/\b(20\d{2})\b/);
             return {
               title: c.title && c.title !== extractDomain(c.url) ? c.title : extractDomain(c.url),
               url: c.url,
               publisher: extractDomain(c.url),
               date: '',
+              publicationDate: '',
+              dataDate: yearMatch ? yearMatch[1] : '',
               tier: classifySourceTier(c.url, c.title),
-              snippet: (c.content || '').slice(0, 450),
+              snippet: content,
+              evidencePassages: content ? [content] : [],
             };
           });
         return {
@@ -637,6 +728,14 @@ export async function fetchWebsiteContent(urlOrDomain, { maxChars = 7000 } = {})
   }
 
   const combined = `${homeText.slice(0, 4800)}${extraText}`.slice(0, maxChars);
+  const crawlDate = new Date().toISOString().slice(0, 10);
+  const pubMatch = combined.match(/(?:published|updated|copyright|\(c\))\D*(20\d{2}(?:-\d{2}-\d{2})?)/i);
+  const passages = combined
+    .split(/\n{2,}/)
+    .map((p) => p.replace(/\s+/g, ' ').trim())
+    .filter((p) => p.length > 40)
+    .slice(0, 8)
+    .map((p) => p.slice(0, 500));
 
   return {
     url: baseUrl,
@@ -648,9 +747,12 @@ export async function fetchWebsiteContent(urlOrDomain, { maxChars = 7000 } = {})
       title: `${titleLine} — Official Website`,
       url: baseUrl,
       publisher: domain,
-      date: new Date().toISOString().slice(0, 10),
+      date: crawlDate,
+      publicationDate: pubMatch ? pubMatch[1] : '',
+      dataDate: `${crawlDate} (Live Crawl)`,
       tier: 'Company Website',
-      snippet: combined.slice(0, 320),
+      snippet: combined.slice(0, 600),
+      evidencePassages: passages.length > 0 ? passages : [combined.slice(0, 800)],
     },
   };
 }
@@ -673,13 +775,19 @@ export async function searchWebGeneral(query, { maxResults = 5, geography = '' }
       if (r.ok) {
         const j = await r.json();
         for (const item of j.results || []) {
+          const snip = (item.content || '').slice(0, 650);
+          const pubDate = item.published_date ? String(item.published_date).slice(0, 10) : '';
+          const yearMatch = `${item.title || ''} ${snip}`.match(/\b(20\d{2}|FY\d{2,4})\b/i);
           results.push({
             title: item.title || extractDomain(item.url),
             url: item.url,
             publisher: extractDomain(item.url),
-            date: item.published_date || '',
+            date: pubDate,
+            publicationDate: pubDate,
+            dataDate: yearMatch ? yearMatch[1].toUpperCase() : pubDate.slice(0, 7),
             tier: classifySourceTier(item.url, item.title),
-            snippet: (item.content || '').slice(0, 400),
+            snippet: snip,
+            evidencePassages: snip ? [snip] : [],
           });
         }
       }
@@ -700,13 +808,19 @@ export async function searchWebGeneral(query, { maxResults = 5, geography = '' }
       if (r.ok) {
         const j = await r.json();
         for (const item of j.organic || []) {
+          const snip = item.snippet || '';
+          const pubDate = item.date || '';
+          const yearMatch = `${item.title || ''} ${snip}`.match(/\b(20\d{2}|FY\d{2,4})\b/i);
           results.push({
             title: item.title || extractDomain(item.link),
             url: item.link,
             publisher: extractDomain(item.link),
-            date: item.date || '',
+            date: pubDate,
+            publicationDate: pubDate,
+            dataDate: yearMatch ? yearMatch[1].toUpperCase() : '',
             tier: classifySourceTier(item.link, item.title),
-            snippet: item.snippet || '',
+            snippet: snip,
+            evidencePassages: snip ? [snip] : [],
           });
         }
       }

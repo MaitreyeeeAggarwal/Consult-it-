@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -17,57 +17,277 @@ import {
   LabelList,
 } from 'recharts';
 import { exportReportAsWord, exportReportAsPdf, buildExportFileName } from '../utils/reportExport';
+import EvidencePanel, { getConfidenceMeta } from './EvidencePanel';
+import StrategicOptionsExhibit from './StrategicOptionsExhibit';
 
 const GOLD = '#c8a84b';
 const NAVY = '#0b253a';
 const PIE_PALETTE = ['#c8a84b', '#0b253a', '#4f6d8a', '#9ca3af', '#d4b86a', '#64748b'];
 
+const EvidenceContext = createContext({
+  activeSectionClaims: [],
+  selectedClaimId: null,
+  onSelectClaim: null,
+  onSelectCitation: null,
+  onInspectMath: null,
+});
+
+function ValidatedDatasetBadge({ section }) {
+  const ctx = useContext(EvidenceContext);
+  if (!section?.validatedChart) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => ctx?.onInspectMath?.()}
+      title={`Deterministic dataset validated (${(section.calculationModelIds || []).join(', ')})`}
+      className="no-print inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-bold uppercase tracking-wider hover:bg-emerald-100 transition-colors"
+    >
+      <span className="material-symbols-outlined text-[12px]">verified</span>
+      Validated Model Dataset
+    </button>
+  );
+}
+
+function normalizeClaimMatch(str = '') {
+  return String(str)
+    .replace(/\[\d+\]/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9.%$+-]+/g, ' ')
+    .trim();
+}
+
+function findMatchingClaimForText(text, claims = []) {
+  if (!text || !Array.isArray(claims) || claims.length === 0) return null;
+  const textNorm = normalizeClaimMatch(text);
+  if (textNorm.length < 10) return null;
+  const textTokens = new Set(textNorm.split(/\s+/).filter((t) => t.length >= 3));
+  const textNums = (text.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+
+  let bestClaim = null;
+  let bestScore = 0;
+
+  for (const claim of claims) {
+    const claimNorm = normalizeClaimMatch(claim.claimText);
+    if (!claimNorm || claimNorm.length < 10) continue;
+
+    if (textNorm.includes(claimNorm) || claimNorm.includes(textNorm)) {
+      const lenRatio = Math.min(textNorm.length, claimNorm.length) / Math.max(textNorm.length, claimNorm.length);
+      const score = 0.7 + lenRatio * 0.3;
+      if (score > bestScore) {
+        bestScore = score;
+        bestClaim = claim;
+      }
+      continue;
+    }
+
+    const claimTokens = claimNorm.split(/\s+/).filter((t) => t.length >= 3);
+    if (claimTokens.length === 0) continue;
+    let hits = 0;
+    for (const tok of claimTokens) {
+      if (textTokens.has(tok)) hits++;
+    }
+    const tokenOverlap = hits / Math.min(claimTokens.length, Math.max(1, textTokens.size));
+    const claimNums = (claim.claimText.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+    const numBonus =
+      claimNums.length > 0 && claimNums.some((cn) => textNums.includes(cn)) ? 0.2 : 0;
+
+    const score = tokenOverlap + numBonus;
+    if (tokenOverlap >= 0.62 && score > bestScore) {
+      bestScore = score;
+      bestClaim = claim;
+    }
+  }
+
+  return bestClaim;
+}
+
+function ClaimRegion({ matchText, className = '', children }) {
+  const ctx = useContext(EvidenceContext);
+  const matched = useMemo(
+    () => (matchText ? findMatchingClaimForText(matchText, ctx?.activeSectionClaims) : null),
+    [matchText, ctx?.activeSectionClaims]
+  );
+
+  if (!matched || !ctx?.onSelectClaim) {
+    return <div className={className}>{children}</div>;
+  }
+
+  const isSelected = ctx.selectedClaimId === matched.id;
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => ctx.onSelectClaim(matched.id)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          ctx.onSelectClaim(matched.id);
+        }
+      }}
+      title="Click to inspect evidence for this metric"
+      className={`${className} cursor-pointer transition-all ${
+        isSelected ? 'ring-2 ring-[#c8a84b] shadow-sm' : 'hover:ring-1 hover:ring-[#c8a84b]/60'
+      }`}
+    >
+      {children}
+    </div>
+  );
+}
+
 /* ─── Citation & Helper Components ─── */
 
+function renderCitationTokens(segment, onSelectCitation, contextText) {
+  const parts = String(segment).split(/(\[\d+\])/g);
+  return parts.map((part, idx) => {
+    const match = part.match(/^\[(\d+)\]$/);
+    if (match) {
+      const id = Number(match[1]);
+      return (
+        <button
+          key={idx}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCitation?.(id, contextText);
+          }}
+          title={`Inspect evidence for source [${id}]`}
+          className="inline-flex items-center px-1.5 py-0.5 mx-0.5 text-[10px] font-bold rounded bg-[#c8a84b]/15 text-[#8c7233] hover:bg-[#c8a84b] hover:text-white transition-colors align-baseline"
+        >
+          [{id}]
+        </button>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 function CitationText({ text, onSelectCitation }) {
+  const ctx = useContext(EvidenceContext);
   if (!text) return null;
-  const parts = String(text).split(/(\[\d+\])/g);
+
+  const claims = ctx?.activeSectionClaims || [];
+  const effectiveSelectCitation = onSelectCitation || ctx?.onSelectCitation;
+  const sentences = claims.length > 0 ? String(text).split(/(?<=[.!?])\s+(?=[A-Z0-9$“"[])/g) : [String(text)];
+
   return (
     <>
-      {parts.map((part, idx) => {
-        const match = part.match(/^\[(\d+)\]$/);
-        if (match) {
-          const id = Number(match[1]);
+      {sentences.map((sentence, sIdx) => {
+        const matchedClaim = claims.length > 0 ? findMatchingClaimForText(sentence, claims) : null;
+        const suffix = sIdx < sentences.length - 1 ? ' ' : '';
+
+        if (matchedClaim && ctx?.onSelectClaim) {
+          const meta = getConfidenceMeta(matchedClaim.confidence);
+          const isSelected = ctx.selectedClaimId === matchedClaim.id;
           return (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => onSelectCitation?.(id)}
-              title={`Jump to source [${id}]`}
-              className="inline-flex items-center px-1.5 py-0.5 mx-0.5 text-[10px] font-bold rounded bg-[#c8a84b]/15 text-[#8c7233] hover:bg-[#c8a84b] hover:text-white transition-colors align-baseline"
-            >
-              [{id}]
-            </button>
+            <React.Fragment key={sIdx}>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  ctx.onSelectClaim(matchedClaim.id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    ctx.onSelectClaim(matchedClaim.id);
+                  }
+                }}
+                title={`Audited claim (${meta.label}) — click to inspect evidence`}
+                className={`cursor-pointer rounded-xs transition-colors ${meta.underlineClass} ${
+                  isSelected ? 'bg-[#c8a84b]/20 ring-1 ring-[#c8a84b]/50 px-0.5' : ''
+                }`}
+              >
+                {renderCitationTokens(sentence, effectiveSelectCitation, sentence)}
+                <span
+                  className={`inline-flex items-center ml-1 px-1 py-0 text-[9px] font-bold rounded border align-middle ${meta.badgeClass}`}
+                >
+                  {meta.label}
+                </span>
+              </span>
+              {suffix}
+            </React.Fragment>
           );
         }
-        return <React.Fragment key={idx}>{part}</React.Fragment>;
+
+        return (
+          <React.Fragment key={sIdx}>
+            {renderCitationTokens(sentence, effectiveSelectCitation, sentence)}
+            {suffix}
+          </React.Fragment>
+        );
       })}
     </>
   );
 }
 
 function SectionCitationsBar({ citations = [], onSelectCitation }) {
-  if (!Array.isArray(citations) || citations.length === 0) return null;
+  const ctx = useContext(EvidenceContext);
+  const sectionClaims = ctx?.activeSectionClaims || [];
+  const hasCitations = Array.isArray(citations) && citations.length > 0;
+
+  if (!hasCitations && sectionClaims.length === 0) return null;
+
   return (
-    <div className="flex flex-wrap items-center gap-1.5 mt-6 pt-4 border-t border-gray-100">
-      <span className="text-[10px] uppercase font-bold tracking-widest text-gray-400 mr-1">
-        Grounded Sources:
-      </span>
-      {citations.map((id) => (
-        <button
-          key={id}
-          type="button"
-          onClick={() => onSelectCitation?.(id)}
-          className="px-2 py-0.5 text-[10px] font-bold rounded-full border border-[#c8a84b]/40 text-[#8c7233] hover:bg-[#c8a84b] hover:text-white transition-colors"
-        >
-          Source [{id}]
-        </button>
-      ))}
+    <div className="mt-6 pt-4 border-t border-gray-100 space-y-3">
+      {sectionClaims.length > 0 && (
+        <div className="no-print">
+          <div className="text-[10px] uppercase font-bold tracking-widest text-gray-400 mb-2">
+            Audited Material Claims in This Exhibit ({sectionClaims.length}) — Click to Inspect Evidence
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {sectionClaims.map((claim) => {
+              const meta = getConfidenceMeta(claim.confidence);
+              const isSelected = ctx?.selectedClaimId === claim.id;
+              const shortText =
+                claim.claimText.length > 78
+                  ? `${claim.claimText.slice(0, 75)}...`
+                  : claim.claimText;
+              return (
+                <button
+                  key={claim.id}
+                  type="button"
+                  onClick={() => ctx?.onSelectClaim?.(claim.id)}
+                  title={claim.claimText}
+                  className={`text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center gap-2 transition-all ${
+                    isSelected
+                      ? 'border-[#c8a84b] bg-[#fdfaf3] shadow-xs ring-1 ring-[#c8a84b]/40'
+                      : 'border-gray-200 bg-white hover:border-[#c8a84b]/60'
+                  }`}
+                >
+                  <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border flex-shrink-0 ${meta.badgeClass}`}>
+                    {meta.label}
+                  </span>
+                  <span className="text-[#0b253a] line-clamp-1">{shortText}</span>
+                  {claim.sourceId && (
+                    <span className="text-[9px] font-black text-[#8c7233] flex-shrink-0">
+                      [{claim.sourceId}]
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {hasCitations && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] uppercase font-bold tracking-widest text-gray-400 mr-1">
+            Grounded Sources:
+          </span>
+          {citations.map((id) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => (onSelectCitation || ctx?.onSelectCitation)?.(id)}
+              className="px-2 py-0.5 text-[10px] font-bold rounded-full border border-[#c8a84b]/40 text-[#8c7233] hover:bg-[#c8a84b] hover:text-white transition-colors"
+            >
+              Source [{id}]
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -86,113 +306,6 @@ function HarveyBall({ score = 0 }) {
         />
       ))}
     </span>
-  );
-}
-
-function CredibilityMeter({ credibility }) {
-  const isObj = credibility && typeof credibility === 'object';
-  const score = isObj ? credibility.score ?? 85 : Number(credibility) || 85;
-  const sourceCount = isObj ? credibility.sourceCount : null;
-  const primaryFilingCount = isObj ? credibility.primaryFilingCount : null;
-  const estimateCount = isObj ? credibility.estimateCount : null;
-  const note = isObj
-    ? credibility.methodologyNote
-    : 'Aggregated from verified research sources.';
-
-  return (
-    <div className="confidence-box">
-      <div className="conf-header">
-        <span>EVIDENCE &amp; CITATION AUDIT</span>
-        <span className="conf-val">{score}%</span>
-      </div>
-      <div className="conf-track">
-        <div className="conf-fill" style={{ width: `${Math.min(100, Math.max(0, score))}%` }}></div>
-      </div>
-      <p className="conf-desc mb-3">{note}</p>
-      {isObj && (
-        <div className="grid grid-cols-3 gap-2 pt-3 border-t border-gray-100 text-center">
-          <div>
-            <div className="text-sm font-bold text-[#0b253a]">{sourceCount ?? 0}</div>
-            <div className="text-[9px] uppercase text-gray-400 font-bold">Sources</div>
-          </div>
-          <div>
-            <div className="text-sm font-bold text-[#8c7233]">{primaryFilingCount ?? 0}</div>
-            <div className="text-[9px] uppercase text-gray-400 font-bold">Filings</div>
-          </div>
-          <div>
-            <div className="text-sm font-bold text-gray-600">{estimateCount ?? 0}</div>
-            <div className="text-[9px] uppercase text-gray-400 font-bold">Estimates</div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function VerifiedSources({ sources = [], highlightedSourceId }) {
-  return (
-    <div className="sidebar-section">
-      <div className="sidebar-header">
-        VERIFIED SOURCES ({sources.length})
-        <span className="material-symbols-outlined info-icon">verified_user</span>
-      </div>
-      {sources.length > 0 ? (
-        <div className="space-y-3">
-          {sources.map((s, i) => {
-            const id = s.id || i + 1;
-            const isHighlighted = highlightedSourceId === id;
-            const tier = s.tier || s.type || 'Web Research';
-            const isPrimary = tier === 'Primary Filing';
-            return (
-              <div
-                key={id}
-                id={`source-card-${id}`}
-                className={`p-3 rounded-lg border transition-all ${
-                  isHighlighted
-                    ? 'border-[#c8a84b] bg-[#fdfaf3] shadow-sm'
-                    : 'border-gray-100 bg-white'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2 mb-1">
-                  <span className="text-[10px] font-black text-[#8c7233]">[{id}]</span>
-                  <span
-                    className={`text-[9px] font-bold px-2 py-0.5 rounded uppercase tracking-wider ${
-                      isPrimary
-                        ? 'bg-[#c8a84b] text-white'
-                        : tier === 'Industry Report'
-                        ? 'bg-[#0b253a] text-white'
-                        : 'bg-gray-100 text-gray-600'
-                    }`}
-                  >
-                    {tier}
-                  </span>
-                </div>
-                {s.url ? (
-                  <a
-                    href={s.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-xs font-semibold text-[#0b253a] hover:text-[#c8a84b] underline-offset-2 hover:underline block leading-snug"
-                  >
-                    {s.title}
-                  </a>
-                ) : (
-                  <h5 className="text-xs font-semibold text-[#0b253a] leading-snug">{s.title}</h5>
-                )}
-                <p className="text-[11px] text-gray-500 mt-1">
-                  {s.publisher || s.source || 'Web Source'}
-                  {s.date ? ` · ${s.date}` : ''}
-                </p>
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <p style={{ fontSize: '0.75rem', color: '#a4a29f' }}>
-          No external source URLs recorded for this briefing.
-        </p>
-      )}
-    </div>
   );
 }
 
@@ -275,14 +388,18 @@ const renderExecutiveSummary = (section, onSelectCitation) => {
           </label>
           <div className="grid grid-cols-2 gap-y-6 gap-x-4">
             {section.quickStats?.map((s, i) => (
-              <div key={i} className="flex flex-col border-l border-gray-200 pl-3">
+              <ClaimRegion
+                key={i}
+                matchText={`${s.label} ${s.value}`}
+                className="flex flex-col border-l border-gray-200 pl-3 rounded-r-lg py-1"
+              >
                 <span className="text-2xl font-serif text-[#0b253a] mb-1">
                   <CitationText text={s.value} onSelectCitation={onSelectCitation} />
                 </span>
                 <span className="text-[9px] uppercase font-bold text-gray-400 tracking-wider leading-tight">
                   {s.label}
                 </span>
-              </div>
+              </ClaimRegion>
             ))}
           </div>
 
@@ -378,7 +495,11 @@ const renderMarketSizing = (section, onSelectCitation) => {
     <div className="animate-in space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {tiers.map((t) => (
-          <div key={t.key} className={`rounded-xl p-5 ${t.style}`}>
+          <ClaimRegion
+            key={t.key}
+            matchText={`${t.key} ${t.data.value} ${t.data.description || ''}`}
+            className={`rounded-xl p-5 ${t.style}`}
+          >
             <div className="text-[10px] font-black uppercase tracking-widest opacity-75 mb-1">
               {t.key}
             </div>
@@ -386,7 +507,7 @@ const renderMarketSizing = (section, onSelectCitation) => {
             <p className="text-xs opacity-85 leading-relaxed">
               <CitationText text={t.data.description} onSelectCitation={onSelectCitation} />
             </p>
-          </div>
+          </ClaimRegion>
         ))}
       </div>
 
@@ -420,8 +541,11 @@ const renderMarketSizing = (section, onSelectCitation) => {
         )}
 
         <div className="border border-gray-100 rounded-xl p-5 bg-[#fcfbf9]">
-          <div className="text-[10px] font-black uppercase tracking-widest text-[#8c7233] mb-2">
-            Sizing Methodology &amp; Explicit Assumptions
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="text-[10px] font-black uppercase tracking-widest text-[#8c7233]">
+              Sizing Methodology &amp; Explicit Assumptions
+            </div>
+            <ValidatedDatasetBadge section={section} />
           </div>
           {section.methodology && (
             <p className="text-xs text-gray-600 mb-3 leading-relaxed">
@@ -457,11 +581,16 @@ const renderBarChart = (section, onSelectCitation) => {
 
   return (
     <div className="border border-gray-100 rounded-xl p-5 bg-white animate-in">
-      {description && (
-        <p className="text-sm text-gray-500 mb-4">
-          <CitationText text={description} onSelectCitation={onSelectCitation} />
-        </p>
-      )}
+      <div className="flex items-start justify-between gap-3 mb-4">
+        {description ? (
+          <p className="text-sm text-gray-500">
+            <CitationText text={description} onSelectCitation={onSelectCitation} />
+          </p>
+        ) : (
+          <span />
+        )}
+        <ValidatedDatasetBadge section={section} />
+      </div>
       <div className="w-full h-[240px]">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data} margin={{ top: 10, right: 16, left: -10, bottom: 0 }}>
@@ -535,11 +664,16 @@ const renderWaterfallChart = (section, onSelectCitation) => {
 
   return (
     <div className="border border-gray-100 rounded-xl p-5 bg-white animate-in">
-      {section.description && (
-        <p className="text-sm text-gray-500 mb-4">
-          <CitationText text={section.description} onSelectCitation={onSelectCitation} />
-        </p>
-      )}
+      <div className="flex items-start justify-between gap-3 mb-4">
+        {section.description ? (
+          <p className="text-sm text-gray-500">
+            <CitationText text={section.description} onSelectCitation={onSelectCitation} />
+          </p>
+        ) : (
+          <span />
+        )}
+        <ValidatedDatasetBadge section={section} />
+      </div>
       <div className="w-full h-[250px]">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={chartData} margin={{ top: 12, right: 16, left: -10, bottom: 0 }}>
@@ -586,11 +720,16 @@ const renderDonutChart = (section, onSelectCitation) => {
 
   return (
     <div className="border border-gray-100 rounded-xl p-5 bg-white animate-in">
-      {section.description && (
-        <p className="text-sm text-gray-500 mb-4">
-          <CitationText text={section.description} onSelectCitation={onSelectCitation} />
-        </p>
-      )}
+      <div className="flex items-start justify-between gap-3 mb-4">
+        {section.description ? (
+          <p className="text-sm text-gray-500">
+            <CitationText text={section.description} onSelectCitation={onSelectCitation} />
+          </p>
+        ) : (
+          <span />
+        )}
+        <ValidatedDatasetBadge section={section} />
+      </div>
       <div className="flex flex-col sm:flex-row items-center gap-8">
         <div className="relative w-44 h-44 flex-shrink-0">
           <ResponsiveContainer width="100%" height="100%">
@@ -789,11 +928,16 @@ const renderCompetitorTable = (section, onSelectCitation) => (
 
 const renderScenarioTable = (section, onSelectCitation) => (
   <div className="animate-in space-y-5">
-    {section.description && (
-      <p className="text-sm text-gray-500">
-        <CitationText text={section.description} onSelectCitation={onSelectCitation} />
-      </p>
-    )}
+    <div className="flex items-start justify-between gap-3">
+      {section.description ? (
+        <p className="text-sm text-gray-500">
+          <CitationText text={section.description} onSelectCitation={onSelectCitation} />
+        </p>
+      ) : (
+        <span />
+      )}
+      <ValidatedDatasetBadge section={section} />
+    </div>
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
       {section.scenarios?.map((sc, i) => {
         const lower = (sc.name || '').toLowerCase();
@@ -840,6 +984,45 @@ const renderScenarioTable = (section, onSelectCitation) => (
         );
       })}
     </div>
+
+    {section.sensitivityMatrix?.rows?.length > 0 && (
+      <div className="border border-gray-100 rounded-xl bg-[#fcfbf9] p-4 overflow-x-auto">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <div className="text-[10px] font-black uppercase tracking-widest text-[#8c7233]">
+              2D Sensitivity Analysis ({section.sensitivityMatrix.baseYear} → {section.sensitivityMatrix.targetYear})
+            </div>
+            <div className="text-[11px] text-gray-500">
+              {section.sensitivityMatrix.rowLabel} vs. {section.sensitivityMatrix.colLabel} (Base: {section.sensitivityMatrix.baseValueDisplay})
+            </div>
+          </div>
+        </div>
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-gray-200 text-left text-[10px] uppercase text-gray-500">
+              <th className="py-2 pr-3">{section.sensitivityMatrix.rowLabel}</th>
+              {section.sensitivityMatrix.columns?.map((col, ci) => (
+                <th key={ci} className="py-2 px-3 text-right">{col}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {section.sensitivityMatrix.rows.map((row, ri) => (
+              <tr key={ri} className={`border-b border-gray-100 ${ri === 1 ? 'bg-white font-semibold' : ''}`}>
+                <td className="py-2 pr-3 text-[#0b253a]">{row.cagrLabel}</td>
+                {row.cells?.map((cell, ci) => (
+                  <td key={ci} className="py-2 px-3 text-right text-gray-700">
+                    <span className="text-[#0b253a] font-semibold">{cell.profit}</span>
+                    <span className="text-[10px] text-gray-400 ml-1">Op. Profit</span>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+
     {section.insight && (
       <p className="text-xs text-gray-500 italic">
         <CitationText text={section.insight} onSelectCitation={onSelectCitation} />
@@ -1393,6 +1576,14 @@ const renderSection = (section, onSelectCitation) => {
     case 'competitor_deep_dives': return renderCompetitorDeepDives(payload, onSelectCitation);
     case 'content_plan':        return renderContentPlan(payload, onSelectCitation);
     case 'gtm_expansion':       return renderGtmExpansion(payload, onSelectCitation);
+    case 'strategic_options':   return (
+      <StrategicOptionsExhibit
+        section={payload}
+        CitationText={CitationText}
+        SectionCitationsBar={SectionCitationsBar}
+        onSelectCitation={onSelectCitation}
+      />
+    );
     case 'stat_highlight':      return renderStatHighlight(payload, onSelectCitation);
     case 'text_section':
     default:                    return renderTextSection({ ...payload, title: title || payload.title }, onSelectCitation);
@@ -1415,6 +1606,7 @@ function iconForSection(section) {
     case 'competitor_deep_dives': return 'compare_arrows';
     case 'content_plan':        return 'campaign';
     case 'gtm_expansion':       return 'location_on';
+    case 'strategic_options':   return 'alt_route';
     case 'insight_cards':       return 'lightbulb';
     default:                    return 'description';
   }
@@ -1450,6 +1642,19 @@ function buildMarkdownExport(report, company, type, geography, reportId) {
         lines.push(`- **${g.area}**: ${g.demandSignal} | ${g.entryPlaybook}`);
       }
     }
+    if (Array.isArray(s.decisions)) {
+      for (const d of s.decisions) {
+        lines.push(`### Decision: ${d.decisionTitle}`);
+        lines.push(`- **Recommended Option:** ${d.recommendedOptionName}`);
+        lines.push(`- **Rationale:** ${d.recommendationRationale}`);
+        if (d.alternatives?.length) {
+          lines.push(`- **Alternatives Evaluated:** ${d.alternatives.map((a) => `${a.optionName} (Impact ${a.impactScore}/10, Feasibility ${a.feasibilityScore}/10)`).join('; ')}`);
+        }
+        if (d.reversalTriggers?.length) {
+          lines.push(`- **Reversal Triggers:** ${d.reversalTriggers.join('; ')}`);
+        }
+      }
+    }
     if (s.insight) lines.push(`> **So What:** ${s.insight}`);
     lines.push('');
   }
@@ -1475,8 +1680,15 @@ export default function ReportView({
   onViewHistory,
 }) {
   const sections = report?.sections || [];
+  const sources = report?.sources || [];
+  const claims = report?.claims || [];
+  const contradictions = report?.contradictions || [];
+
   const [activeIdx, setActiveIdx] = useState(0);
-  const [highlightedSourceId, setHighlightedSourceId] = useState(null);
+  const [selectedClaimId, setSelectedClaimId] = useState(() => claims[0]?.id || null);
+  const [highlightedSourceId, setHighlightedSourceId] = useState(() => claims[0]?.sourceId || null);
+  const [matchingClaimIdsForCitation, setMatchingClaimIdsForCitation] = useState([]);
+  const [rightTab, setRightTab] = useState('evidence');
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
@@ -1485,16 +1697,65 @@ export default function ReportView({
   const [exportingWord, setExportingWord] = useState(false);
   const printRootRef = useRef(null);
 
+  const activeSectionClaims = useMemo(
+    () => claims.filter((c) => c.sectionIndex === activeIdx),
+    [claims, activeIdx]
+  );
+
+  // Keep selected claim aligned when changing exhibits via left sidebar if nothing in that exhibit is selected
+  useEffect(() => {
+    if (claims.length === 0) return;
+    const current = claims.find((c) => c.id === selectedClaimId);
+    if (!current || current.sectionIndex !== activeIdx) {
+      const firstInExhibit = claims.find((c) => c.sectionIndex === activeIdx);
+      if (firstInExhibit) {
+        setSelectedClaimId(firstInExhibit.id);
+        setHighlightedSourceId(firstInExhibit.sourceId || null);
+        setMatchingClaimIdsForCitation([]);
+      }
+    }
+  }, [activeIdx, claims]);
+
   const stableReportId = useMemo(() => {
     if (report?.reportId) return report.reportId;
     const clean = (company || 'CI').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4) || 'DOSS';
     return `CI-${clean}-${sections.length}EX`;
   }, [report?.reportId, company, sections.length]);
 
-  const handleSelectCitation = (id) => {
+  const handleSelectClaim = (claimId) => {
+    const target = claims.find((c) => c.id === claimId);
+    if (!target) return;
+    setSelectedClaimId(target.id);
+    setHighlightedSourceId(target.sourceId || null);
+    setMatchingClaimIdsForCitation([]);
+    setRightTab('evidence');
+    if (Number.isInteger(target.sectionIndex) && target.sectionIndex !== activeIdx) {
+      setActiveIdx(target.sectionIndex);
+    }
+  };
+
+  const handleSelectCitation = (id, contextText = '') => {
     setHighlightedSourceId(id);
-    const el = document.getElementById(`source-card-${id}`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setRightTab('evidence');
+
+    const mapped = claims.filter(
+      (c) => c.sourceId === id || c.supportingSourceIds?.includes(id)
+    );
+    const inActiveExhibit = mapped.filter((c) => c.sectionIndex === activeIdx);
+    const pool = inActiveExhibit.length > 0 ? inActiveExhibit : mapped;
+
+    if (pool.length > 0) {
+      let best = pool[0];
+      if (contextText) {
+        const matched = findMatchingClaimForText(contextText, pool);
+        if (matched) best = matched;
+      }
+      setMatchingClaimIdsForCitation(pool.map((c) => c.id));
+      setSelectedClaimId(best.id);
+    } else {
+      setMatchingClaimIdsForCitation([]);
+      setSelectedClaimId(null);
+    }
   };
 
   const handleDownloadMarkdown = () => {
@@ -1744,7 +2005,17 @@ export default function ReportView({
               </h1>
             </div>
 
-            <div>{renderSection(activeSection, handleSelectCitation)}</div>
+            <EvidenceContext.Provider
+              value={{
+                activeSectionClaims,
+                selectedClaimId,
+                onSelectClaim: handleSelectClaim,
+                onSelectCitation: handleSelectCitation,
+                onInspectMath: () => setRightTab('math'),
+              }}
+            >
+              <div>{renderSection(activeSection, handleSelectCitation)}</div>
+            </EvidenceContext.Provider>
 
             <div className="flex justify-between items-center mt-10 pt-6 border-t border-gray-100">
               <button
@@ -1824,12 +2095,24 @@ export default function ReportView({
           </div>
         </main>
 
-        {/* Right Sidebar */}
+        {/* Right Sidebar: Evidence & Verification Panel */}
         <aside className="report-right-sidebar no-print">
-          <CredibilityMeter credibility={report?.credibility} />
-          <div className="mt-8">
-            <VerifiedSources sources={report?.sources} highlightedSourceId={highlightedSourceId} />
-          </div>
+          <EvidencePanel
+            credibility={report?.credibility}
+            sources={sources}
+            claims={claims}
+            contradictions={contradictions}
+            calculationModels={report?.calculationModels || []}
+            financialValidation={report?.financialValidation || null}
+            activeSectionIndex={activeIdx}
+            selectedClaimId={selectedClaimId}
+            highlightedSourceId={highlightedSourceId}
+            matchingClaimIdsForCitation={matchingClaimIdsForCitation}
+            activeTab={rightTab}
+            onTabChange={setRightTab}
+            onSelectClaim={handleSelectClaim}
+            onSelectSource={(sourceId) => handleSelectCitation(sourceId)}
+          />
         </aside>
       </div>
 

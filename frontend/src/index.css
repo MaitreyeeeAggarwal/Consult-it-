@@ -1565,9 +1565,9 @@
 
 /* --- Right Sidebar --- */
 .report-right-sidebar {
-  width: 316px;
+  width: 376px;
   flex-shrink: 0;
-  padding: 36px 20px;
+  padding: 28px 20px;
   background-color: #ffffff;
   border-left: 1px solid #f0efeb;
   overflow-wrap: break-word;
