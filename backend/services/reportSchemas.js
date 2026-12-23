@@ -1,0 +1,499 @@
+import { z } from 'zod';
+
+/**
+ * Zod schemas for institutional Sequoia / McKinsey consulting exhibits
+ * and runtime validation/normalization.
+ */
+
+export const SourceSchema = z.object({
+  id: z.number().int().positive(),
+  title: z.string().min(1),
+  url: z.string().optional().default(''),
+  publisher: z.string().optional().default('Web Source'),
+  date: z.string().optional().default(''),
+  tier: z
+    .enum(['Primary Filing', 'Company Website', 'Industry Report', 'News', 'Reference', 'Web Research', 'Estimate'])
+    .catch('Web Research'),
+  snippet: z.string().optional().default(''),
+});
+
+const CitationIdsSchema = z.array(z.number().int().positive()).optional().default([]);
+
+const CoercedNumber = z.union([z.number(), z.string()]).transform((v) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  const cleaned = String(v).replace(/[^0-9.-]/g, '');
+  const n = Number.parseFloat(cleaned);
+  return Number.isFinite(n) ? n : 0;
+});
+
+const ExecutiveSummarySchema = z
+  .object({
+    type: z.literal('executive_summary'),
+    title: z.string(),
+    situation: z.string().optional().default(''),
+    complication: z.string().optional().default(''),
+    question: z.string().optional().default(''),
+    answer: z.string().optional().default(''),
+    pullQuote: z.string().optional().default(''),
+    body: z.string().optional().default(''),
+    quickStats: z
+      .array(
+        z.object({
+          label: z.string(),
+          value: z.union([z.string(), z.number()]).transform(String),
+        })
+      )
+      .optional()
+      .default([]),
+    confidence: z.enum(['HIGH', 'MEDIUM', 'LOW']).catch('MEDIUM'),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const WhyNowSchema = z
+  .object({
+    type: z.literal('why_now'),
+    title: z.string(),
+    catalyst: z.string().optional().default(''),
+    timingAssessment: z.string().optional().default(''),
+    drivers: z
+      .array(
+        z.object({
+          title: z.string(),
+          category: z.string().optional().default('Inflection'),
+          evidence: z.string(),
+          citationIds: CitationIdsSchema,
+        })
+      )
+      .optional()
+      .default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const MarketSizingSchema = z
+  .object({
+    type: z.literal('market_sizing'),
+    title: z.string(),
+    tam: z.object({ value: z.string(), description: z.string().optional().default('') }).optional(),
+    sam: z.object({ value: z.string(), description: z.string().optional().default('') }).optional(),
+    som: z.object({ value: z.string(), description: z.string().optional().default('') }).optional(),
+    cagr: z.string().optional().default(''),
+    methodology: z.string().optional().default('Bottom-up & Top-down triangulation'),
+    assumptions: z.array(z.string()).optional().default([]),
+    chartData: z
+      .array(
+        z.object({
+          label: z.string(),
+          value: CoercedNumber,
+        })
+      )
+      .optional()
+      .default([]),
+    unit: z.string().optional().default('$B'),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const BarChartSchema = z
+  .object({
+    type: z.literal('bar_chart'),
+    title: z.string(),
+    description: z.string().optional().default(''),
+    unit: z.string().optional().default(''),
+    seriesKeys: z.array(z.string()).optional().default([]),
+    chartData: z
+      .array(
+        z
+          .object({
+            label: z.union([z.string(), z.number()]).transform(String),
+            value: CoercedNumber.optional(),
+          })
+          .passthrough()
+      )
+      .optional()
+      .default([]),
+    sourceNote: z.string().optional().default(''),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const WaterfallChartSchema = z
+  .object({
+    type: z.literal('waterfall_chart'),
+    title: z.string(),
+    description: z.string().optional().default(''),
+    unit: z.string().optional().default('$B'),
+    steps: z
+      .array(
+        z.object({
+          label: z.string(),
+          value: CoercedNumber,
+          kind: z.enum(['start', 'positive', 'negative', 'total']).catch('positive'),
+        })
+      )
+      .optional()
+      .default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const DonutChartSchema = z
+  .object({
+    type: z.literal('donut_chart'),
+    title: z.string(),
+    description: z.string().optional().default(''),
+    segments: z
+      .array(
+        z.object({
+          label: z.string(),
+          value: CoercedNumber,
+          color: z.string().optional(),
+        })
+      )
+      .optional()
+      .default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const PositioningMatrixSchema = z
+  .object({
+    type: z.literal('positioning_matrix'),
+    title: z.string(),
+    description: z.string().optional().default(''),
+    xAxisLabel: z.string().optional().default('Execution & GTM Velocity →'),
+    yAxisLabel: z.string().optional().default('Product Depth & Moat →'),
+    quadrants: z
+      .object({
+        topRight: z.string().optional().default('Category Leaders'),
+        topLeft: z.string().optional().default('Niche Innovators'),
+        bottomRight: z.string().optional().default('Scale Challengers'),
+        bottomLeft: z.string().optional().default('Emerging / Legacy'),
+      })
+      .optional(),
+    points: z
+      .array(
+        z.object({
+          name: z.string(),
+          x: CoercedNumber,
+          y: CoercedNumber,
+          highlight: z.boolean().optional().default(false),
+        })
+      )
+      .optional()
+      .default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const CompetitorCellSchema = z.union([
+  z.string(),
+  z.number(),
+  z.object({
+    label: z.string().optional().default(''),
+    score: z.number().min(0).max(5).optional(),
+  }),
+]);
+
+const CompetitorTableSchema = z
+  .object({
+    type: z.literal('competitor_table'),
+    title: z.string(),
+    columns: z.array(z.string()).optional().default([]),
+    rows: z.array(z.array(CompetitorCellSchema)).optional().default([]),
+    sevenPowersSummary: z.string().optional().default(''),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const ScenarioTableSchema = z
+  .object({
+    type: z.literal('scenario_table'),
+    title: z.string(),
+    description: z.string().optional().default(''),
+    scenarios: z
+      .array(
+        z.object({
+          name: z.string(),
+          probability: z.string().optional().default(''),
+          keyDrivers: z.array(z.string()).optional().default([]),
+          financialOutcome: z.string().optional().default(''),
+          strategicImplication: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const InsightCardsSchema = z
+  .object({
+    type: z.literal('insight_cards'),
+    title: z.string(),
+    cards: z
+      .array(
+        z.object({
+          title: z.string(),
+          description: z.string(),
+          highlighted: z.boolean().optional().default(false),
+          ctaLabel: z.string().optional().default('Strategic Pillar'),
+          horizon: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const OpportunitiesRisksSchema = z
+  .object({
+    type: z.literal('opportunities_risks'),
+    title: z.string(),
+    opportunities: z
+      .array(
+        z.object({
+          title: z.string(),
+          description: z.string(),
+          impact: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    risks: z
+      .array(
+        z.object({
+          title: z.string(),
+          description: z.string(),
+          severity: z.string().optional().default(''),
+          mitigation: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const PersonaCardsSchema = z
+  .object({
+    type: z.literal('persona_cards'),
+    title: z.string(),
+    personas: z
+      .array(
+        z.object({
+          name: z.string(),
+          segment: z.string().optional().default('Core ICP'),
+          painPoints: z.array(z.string()).optional().default([]),
+          motivation: z.string().optional().default(''),
+          willingnessToPay: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const StatHighlightSchema = z
+  .object({
+    type: z.literal('stat_highlight'),
+    title: z.string(),
+    stats: z
+      .array(
+        z.object({
+          label: z.string(),
+          value: z.union([z.string(), z.number()]).transform(String),
+          trend: z.enum(['up', 'down', 'flat']).catch('up'),
+          change: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    context: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const CompetitorDeepDivesSchema = z
+  .object({
+    type: z.literal('competitor_deep_dives'),
+    title: z.string(),
+    whitespaceSummary: z.string().optional().default(''),
+    competitors: z
+      .array(
+        z.object({
+          name: z.string(),
+          website: z.string().optional().default(''),
+          servicesOffered: z.string().optional().default(''),
+          pricing: z.string().optional().default('Not publicly disclosed'),
+          marketPositioning: z.string().optional().default(''),
+          marketingChannels: z.string().optional().default(''),
+          salesStrategy: z.string().optional().default(''),
+          customerFeedback: z.string().optional().default(''),
+          customerJourney: z.string().optional().default(''),
+          swot: z
+            .object({
+              strengths: z.array(z.string()).optional().default([]),
+              weaknesses: z.array(z.string()).optional().default([]),
+              opportunities: z.array(z.string()).optional().default([]),
+              threats: z.array(z.string()).optional().default([]),
+            })
+            .optional(),
+          comparisonVsUs: z.string().optional().default(''),
+          takeawayForUs: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const ContentPlanSchema = z
+  .object({
+    type: z.literal('content_plan'),
+    title: z.string(),
+    channelAudit: z
+      .array(
+        z.object({
+          channel: z.string(),
+          whatWorks: z.string().optional().default(''),
+          whatIsMissing: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    brandStoryAndTone: z.string().optional().default(''),
+    contentPillars: z.array(z.string()).optional().default([]),
+    threeMonthCalendar: z
+      .array(
+        z.object({
+          month: z.string(),
+          theme: z.string(),
+          formats: z.string().optional().default(''),
+          platforms: z.string().optional().default(''),
+          cadence: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    influencerTargets: z.array(z.string()).optional().default([]),
+    repeatBookingIdeas: z.array(z.string()).optional().default([]),
+    platformPlan: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const GtmExpansionSchema = z
+  .object({
+    type: z.literal('gtm_expansion'),
+    title: z.string(),
+    geographicExpansion: z
+      .array(
+        z.object({
+          area: z.string(),
+          demandSignal: z.string().optional().default(''),
+          competitionLevel: z.string().optional().default(''),
+          entryPlaybook: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    localAcquisitionChannels: z
+      .array(
+        z.object({
+          channel: z.string(),
+          tactic: z.string(),
+          expectedImpact: z.string().optional().default(''),
+        })
+      )
+      .optional()
+      .default([]),
+    insight: z.string().optional().default(''),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+const TextSectionSchema = z
+  .object({
+    type: z.literal('text_section'),
+    title: z.string(),
+    body: z.string().optional().default(''),
+    bulletPoints: z.array(z.string()).optional().default([]),
+    citations: CitationIdsSchema,
+  })
+  .passthrough();
+
+export const SectionSchema = z.discriminatedUnion('type', [
+  ExecutiveSummarySchema,
+  WhyNowSchema,
+  MarketSizingSchema,
+  BarChartSchema,
+  WaterfallChartSchema,
+  DonutChartSchema,
+  PositioningMatrixSchema,
+  CompetitorTableSchema,
+  ScenarioTableSchema,
+  InsightCardsSchema,
+  OpportunitiesRisksSchema,
+  PersonaCardsSchema,
+  CompetitorDeepDivesSchema,
+  ContentPlanSchema,
+  GtmExpansionSchema,
+  StatHighlightSchema,
+  TextSectionSchema,
+]);
+
+export const SectionsArraySchema = z.array(SectionSchema).min(1);
+
+export const CredibilitySchema = z.object({
+  score: z.number().min(0).max(100),
+  sourceCount: z.number().int().nonnegative(),
+  primaryFilingCount: z.number().int().nonnegative(),
+  verifiedFactCount: z.number().int().nonnegative(),
+  estimateCount: z.number().int().nonnegative(),
+  methodologyNote: z.string(),
+});
+
+/**
+ * Validates raw section arrays with graceful fallback to text_section for malformed items.
+ */
+export function validateAndNormalizeSections(rawSections) {
+  if (!Array.isArray(rawSections)) {
+    throw new Error('Report sections must be an array.');
+  }
+
+  const normalized = [];
+  for (const raw of rawSections) {
+    if (!raw || typeof raw !== 'object') continue;
+    const parsed = SectionSchema.safeParse(raw);
+    if (parsed.success) {
+      normalized.push(parsed.data);
+    } else {
+      // Fallback: coerce into a safe text_section rather than dropping valid prose
+      normalized.push({
+        type: 'text_section',
+        title: String(raw.title || 'Strategic Analysis'),
+        body: String(raw.body || raw.content || raw.answer || raw.insight || JSON.stringify(raw).slice(0, 500)),
+        bulletPoints: Array.isArray(raw.bulletPoints || raw.bullets) ? raw.bulletPoints || raw.bullets : [],
+        citations: Array.isArray(raw.citations) ? raw.citations : [],
+      });
+    }
+  }
+
+  if (normalized.length === 0) {
+    throw new Error('No valid sections could be parsed from AI output.');
+  }
+  return normalized;
+}
+

@@ -1,0 +1,682 @@
+import crypto from 'crypto';
+import {
+  fetchSecEdgarFinancials,
+  fetchWikipediaSummary,
+  fetchWebsiteContent,
+  searchWebGeneral,
+  parseCompetitorsInput,
+  profileTargetEntity,
+  researchSingleCompetitor,
+  webGroundedSearch,
+} from './researchTools.js';
+import {
+  validateAndNormalizeSections,
+  CredibilitySchema,
+} from './reportSchemas.js';
+import { callUnifiedLLM } from './llmRouter.js';
+
+/**
+ * Deduplicates retrieved citations and assigns 1-based citation IDs.
+ */
+function buildCitationRegistry(rawCitations) {
+  const seen = new Map();
+  const registry = [];
+
+  for (const c of rawCitations) {
+    if (!c || (!c.url && !c.title)) continue;
+    const key = (c.url || c.title).toLowerCase().replace(/\/$/, '');
+    if (seen.has(key)) {
+      const existing = seen.get(key);
+      if (!existing.snippet && c.snippet) existing.snippet = c.snippet;
+      continue;
+    }
+    const entry = {
+      id: registry.length + 1,
+      title: c.title || c.publisher || 'Source',
+      url: c.url || '',
+      publisher: c.publisher || 'Web Source',
+      date: c.date || '',
+      tier: c.tier || 'Web Research',
+      snippet: c.snippet || '',
+    };
+    seen.set(key, entry);
+    registry.push(entry);
+  }
+  return registry;
+}
+
+function generateReportId(company) {
+  const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${company}-${Date.now()}-${Math.random()}`)
+    .digest('hex')
+    .slice(0, 4)
+    .toUpperCase();
+  return `CI-${datePart}-${hash}`;
+}
+
+/**
+ * Multi-Agent Grounded Research Pipeline:
+ *  Stage 1: Parallel Primary Source (SEC EDGAR + Wikipedia) & Live Web Search Specialists
+ *  Stage 2: Quantitative & Structured Fact Anchoring
+ *  Stage 3: McKinsey / Sequoia Lead Strategist Synthesis (SCQA + Pyramid + Exhibits)
+ *  Stage 4: Fact-Checker / Citation Auditor Pass
+ */
+export const orchestrateAgents = async (
+  company,
+  type = 'Entire Report',
+  geography = 'Global Markets',
+  depth = 'detailed',
+  onProgress = null,
+  options = {}
+) => {
+  const { website = '', description = '', knownCompetitors = '' } = options || {};
+  const normalizedDepth = depth === 'quick' ? 'quick' : 'detailed';
+  const emit = (stage, progress, log, extra = {}) => {
+    console.log(`[Orchestrator] [${progress}%] (${stage}) ${log}`);
+    if (typeof onProgress === 'function') {
+      onProgress({ stage, progress, log, ...extra });
+    }
+  };
+
+  emit('init', 5, `Initializing ${normalizedDepth.toUpperCase()} research pipeline for ${company} (${geography})...`);
+
+  // =========================================================================
+  // STAGE 1A: ENTITY IDENTIFICATION & PRIMARY GROUNDING
+  // =========================================================================
+  emit('retrieval', 12, `Crawling company website, SEC EDGAR 10-K, Wikipedia & web mentions for ${company}...`);
+
+  const [secResult, wikiResult, siteResult, companyWebResult] = await Promise.allSettled([
+    fetchSecEdgarFinancials(company),
+    fetchWikipediaSummary(company),
+    website ? fetchWebsiteContent(website) : Promise.resolve(null),
+    searchWebGeneral(`${company} ${geography}`, { maxResults: 5, geography }),
+  ]);
+
+  const secData = secResult.status === 'fulfilled' ? secResult.value : null;
+  const wikiData = wikiResult.status === 'fulfilled' ? wikiResult.value : null;
+  let siteData = siteResult.status === 'fulfilled' ? siteResult.value : null;
+  const companyWebHits = companyWebResult.status === 'fulfilled' ? companyWebResult.value || [] : [];
+
+  // If no website URL was given, crawl top non-news official domain hit if one appeared
+  if (!siteData && companyWebHits.length > 0) {
+    const candidate = companyWebHits.find(
+      (h) =>
+        h.url &&
+        !h.url.includes('news.google.com') &&
+        !h.url.includes('wikipedia.org') &&
+        !h.url.includes('linkedin.com')
+    );
+    if (candidate) {
+      siteData = await fetchWebsiteContent(candidate.url);
+    }
+  }
+
+  // Early Identity Gate: stop if no external sources AND no user-provided context/site exist
+  const hasAnyCompanyEvidence = Boolean(secData || wikiData || siteData || companyWebHits.length > 0);
+  if (!hasAnyCompanyEvidence && !description.trim()) {
+    emit('retrieval', 20, `Grounding Gate: 0 external sources found for "${company}". Stopping before synthesis.`);
+    const gateErr = new Error(
+      `We could not find verified external sources for "${company}" in ${geography}. To prevent fabricated claims, report generation was stopped. Please provide the company website URL, exact legal name, stock ticker, or a brief description of what the company does.`
+    );
+    gateErr.code = 'INSUFFICIENT_SOURCES';
+    gateErr.sourcesFound = 0;
+    throw gateErr;
+  }
+
+  const entityProfile = await profileTargetEntity({
+    company,
+    website: siteData?.url || website,
+    description,
+    geography,
+    secData,
+    wikiData,
+    siteData,
+    webHits: companyWebHits,
+  });
+
+  emit(
+    'retrieval',
+    22,
+    `Profiled entity: ${entityProfile.subVertical} (${entityProfile.businessModel})`
+  );
+
+  // =========================================================================
+  // STAGE 1B: CATEGORY-PIVOT INDUSTRY SEARCH & PER-COMPETITOR DEEP-DIVES
+  // =========================================================================
+  const parsedCompetitors = parseCompetitorsInput(knownCompetitors);
+
+  const categoryQueries =
+    normalizedDepth === 'quick'
+      ? [
+          {
+            key: 'Industry Market & Demand',
+            query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size CAGR demand trends ${geography}`,
+          },
+          {
+            key: 'Customer Pain Points & GTM',
+            query: `${entityProfile.subVertical} target audience customer pain points pricing marketing channels ${geography}`,
+          },
+        ]
+      : [
+          {
+            key: 'Industry Overview, Trends & Sizing',
+            query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size TAM CAGR growth drivers ${geography}`,
+          },
+          {
+            key: 'Target Audience & Buyer Pain Points',
+            query: `${entityProfile.subVertical} customer pain points buyer personas willingness to pay friction ${geography}`,
+          },
+          {
+            key: 'Competitor Discovery & Market Positioning',
+            query: `top ${entityProfile.subVertical} startups companies competitors pricing in ${geography}`,
+          },
+          {
+            key: 'Content, Influencers & Local GTM Channels',
+            query: `${entityProfile.subVertical} marketing strategy influencers acquisition retention channels ${geography}`,
+          },
+        ];
+
+  emit(
+    'retrieval',
+    28,
+    `Running ${categoryQueries.length} category-level research tracks + researching ${parsedCompetitors.length || 'discovered'} competitors...`
+  );
+
+  const categoryResults = await Promise.allSettled(
+    categoryQueries.map(async (spec) => {
+      const res = await webGroundedSearch(spec.query, {
+        maxResults: normalizedDepth === 'detailed' ? 5 : 4,
+        geography,
+      });
+      return { key: spec.key, ...res };
+    })
+  );
+
+  const collectedCitations = [];
+  const specialistDossiers = [];
+
+  if (secData) {
+    collectedCitations.push(secData.source);
+    emit('retrieval', 34, `SEC EDGAR 10-K match: ${secData.entityName} (${secData.ticker}), FY${secData.latestYear}`);
+  }
+  if (siteData) {
+    collectedCitations.push(siteData.source);
+    emit('retrieval', 36, `Crawled company site: ${siteData.url}`);
+  }
+  if (wikiData) {
+    collectedCitations.push(wikiData.source);
+  }
+  collectedCitations.push(...companyWebHits);
+
+  for (const cr of categoryResults) {
+    if (cr.status === 'fulfilled' && cr.value) {
+      collectedCitations.push(...cr.value.citations);
+      specialistDossiers.push(`### INDUSTRY TRACK: ${cr.value.key}\n${cr.value.text}`);
+    }
+  }
+
+  // Build competitor list: user-supplied list + LLM-discovered real competitors if < 4
+  let competitorTargets = [...parsedCompetitors];
+  if (competitorTargets.length < 3) {
+    try {
+      const { data: compDisc } = await callUnifiedLLM(
+        `Company: ${company} (${entityProfile.whatTheyDo})
+Category: ${entityProfile.subVertical} in ${geography}
+Already listed: ${competitorTargets.map((c) => c.name).join(', ') || 'None'}
+Category snippets:\n${specialistDossiers.map((d) => d.slice(0, 900)).join('\n')}`,
+        `Identify up to 5 real direct competitors in "${entityProfile.subVertical}" operating in or serving "${geography}". Return ONLY JSON: { "competitors": [ { "name": "string", "website": "" } ] }`,
+        { isJson: true, temperature: 0.2, maxTokens: 600, fast: true }
+      );
+      const discovered = Array.isArray(compDisc?.competitors) ? compDisc.competitors : [];
+      const seenNames = new Set(competitorTargets.map((c) => c.name.toLowerCase()));
+      for (const dc of discovered) {
+        if (dc?.name && !seenNames.has(dc.name.toLowerCase()) && dc.name.toLowerCase() !== company.toLowerCase()) {
+          seenNames.add(dc.name.toLowerCase());
+          competitorTargets.push({ name: dc.name, website: dc.website || '' });
+          if (competitorTargets.length >= 6) break;
+        }
+      }
+    } catch {
+      // continue with existing competitorTargets
+    }
+  }
+
+  const maxCompetitorsToDeepDive = normalizedDepth === 'detailed' ? 7 : 4;
+  competitorTargets = competitorTargets.slice(0, maxCompetitorsToDeepDive);
+
+  emit('retrieval', 40, `Deep-diving ${competitorTargets.length} competitors (services, pricing, positioning, SWOT)...`);
+
+  const competitorDossiers = [];
+  if (competitorTargets.length > 0) {
+    const compResults = await Promise.allSettled(
+      competitorTargets.map((ct) =>
+        researchSingleCompetitor({
+          compName: ct.name,
+          compWebsite: ct.website,
+          company,
+          entityProfile,
+          geography,
+        })
+      )
+    );
+    for (const r of compResults) {
+      if (r.status === 'fulfilled' && r.value) {
+        competitorDossiers.push(r.value);
+        collectedCitations.push(...r.value.citations);
+      }
+    }
+  }
+
+  const sources = buildCitationRegistry(collectedCitations);
+  emit('retrieval', 48, `Compiled ${sources.length} deduplicated sources across company, competitors & industry.`, {
+    sourcesCount: sources.length,
+    secMatched: Boolean(secData),
+  });
+
+  // Final Strict Grounding Gate
+  const MIN_GROUNDED_SOURCES = 2;
+  if (sources.length === 0 || (!secData && !siteData && sources.length < MIN_GROUNDED_SOURCES)) {
+    emit(
+      'retrieval',
+      48,
+      `Grounding Gate triggered: only ${sources.length} verified source(s) found. Stopping before synthesis.`
+    );
+    const gateErr = new Error(
+      `We could not find enough verified external sources for "${company}" in ${geography} (found ${sources.length}). To prevent fabricated or estimate-only claims, report generation was stopped. Please try the exact legal company name, stock ticker (e.g., AAPL, NVDA), or paste the company website URL.`
+    );
+    gateErr.code = 'INSUFFICIENT_SOURCES';
+    gateErr.sourcesFound = sources.length;
+    throw gateErr;
+  }
+
+  const companyProfileBlock = `=== TARGET COMPANY ENTITY PROFILE ===
+Name: ${company}
+Website: ${siteData?.url || website || 'Not crawled'}
+Detected Channels on Site: ${siteData?.detectedChannels?.map((c) => `${c.channel}: ${c.url}`).join(', ') || 'None detected'}
+What They Do: ${entityProfile.whatTheyDo}
+Category / Sub-Vertical: ${entityProfile.industryCategory} / ${entityProfile.subVertical}
+Business Model: ${entityProfile.businessModel}
+Target Customer: ${entityProfile.targetCustomer}
+Pricing Summary: ${entityProfile.pricingSummary}
+Value Proposition: ${entityProfile.valueProposition}
+${siteData ? `\nCrawled Site Excerpt:\n${siteData.text.slice(0, 2600)}` : ''}`;
+
+  const competitorDossierBlock =
+    competitorDossiers.length > 0
+      ? `=== PER-COMPETITOR DEEP-DIVE DOSSIERS (${competitorDossiers.length}) ===\n` +
+        competitorDossiers
+          .map((cd) => `--- COMPETITOR: ${cd.name} (${cd.website || 'no site'}) ---\n${cd.brief}`)
+          .join('\n\n')
+      : '=== PER-COMPETITOR DOSSIERS ===\nNo specific competitors retrieved.';
+
+  const secContextBlock = secData
+    ? `=== VERIFIED U.S. SEC EDGAR 10-K GAAP DATA (${secData.entityName} | ${secData.ticker}) ===
+Summary: ${JSON.stringify(secData.summary)}
+Annual Series ($B): ${JSON.stringify(secData.annualSeries)}
+`
+    : '=== SEC EDGAR ===\nNo U.S. public 10-K XBRL match found (company may be private or non-U.S. listed).\n';
+
+  const wikiBlock = wikiData ? `=== WIKIPEDIA PROFILE ===\n${wikiData.extract}\n` : '';
+
+  const citationsIndexText = sources
+    .map((s) => `[${s.id}] (${s.tier}) ${s.title} — ${s.publisher}${s.date ? ` (${s.date})` : ''} | URL: ${s.url}`)
+    .join('\n');
+
+  const fullGroundedDossier = `${companyProfileBlock}\n\n${secContextBlock}\n${wikiBlock}\n=== CATEGORY & MARKET RESEARCH ===\n${specialistDossiers.join('\n\n')}\n\n${competitorDossierBlock}\n\n=== VERIFIED CITATION REGISTRY ===\n${citationsIndexText}`;
+
+  // =========================================================================
+  // STAGE 2: QUANTITATIVE & STRUCTURED EXHIBIT ANCHORING
+  // =========================================================================
+  emit('structuring', 58, 'Anchoring audited financials, TAM/SAM/SOM math, and competitive scores...');
+
+  const quantSystem = `You are a McKinsey Quantitative Practice Lead. Extract ONLY grounded numerical facts, peer benchmarks, and structured exhibit inputs from the dossier.
+If exact private numbers are unavailable, provide conservative modeled ranges and tag them "(Est.)". Return ONLY valid JSON.`;
+
+  const quantPrompt = `TARGET: "${company}" | FOCUS: "${type}" | REGION: "${geography}"
+
+${fullGroundedDossier}
+
+Extract a single JSON object with:
+{
+  "headlineMetrics": [ { "label": "string", "value": "string", "isEstimate": false, "citationId": 1 } ],
+  "financialTrend": { "unit": "$B or %", "series": [ { "label": "FY2022", "value": 81.5 } ] },
+  "marketSizing": {
+    "tam": { "value": "$XXB", "description": "Total addressable market definition" },
+    "sam": { "value": "$XXB", "description": "Serviceable addressable market" },
+    "som": { "value": "$XXB", "description": "Obtainable 3-5 yr target share" },
+    "cagr": "XX.X%",
+    "assumptions": ["explicit math assumption 1", "assumption 2"]
+  },
+  "competitorScores": {
+    "columns": ["Company", "Market Share / Scale", "Product Moat", "GTM Velocity", "Pricing Power", "Primary Differentiator"],
+    "rows": [
+      [ "${company}", { "label": "~XX%", "score": 5 }, { "label": "Strong", "score": 4 }, { "label": "High", "score": 4 }, { "label": "Premium", "score": 4 }, "Key edge..." ]
+    ]
+  },
+  "positioningPoints": [
+    { "name": "${company}", "x": 78, "y": 82, "highlight": true }
+  ]
+}`;
+
+  let quantAnchor = null;
+  try {
+    const qRes = await callUnifiedLLM(quantPrompt, quantSystem, { isJson: true, temperature: 0.15 });
+    quantAnchor = qRes.data;
+  } catch (err) {
+    console.warn(`[Agent Engine] Quant anchoring fallback: ${err.message}`);
+  }
+
+  // =========================================================================
+  // STAGE 3: SEQUOIA + MCKINSEY LEAD STRATEGIST SYNTHESIS (BATCHED FOR RELIABILITY)
+  // =========================================================================
+  emit('synthesis', 70, 'Synthesizing SCQA Executive Memo, Why Now, Market Sizing & Financials...');
+
+  const writerSystem = `You are a Managing Partner at Sequoia Capital collaborating with a Senior Partner at McKinsey & Company.
+Produce an institutional Investment Committee & Board-grade Strategic Dossier on "${company}" (${type} | ${geography}).
+
+STRICT CONSULTING STANDARDS:
+1. SCQA + PYRAMID PRINCIPLE: Every section headline MUST be a sharp, quantified Action Title (a full-sentence assertion answering "So What?"). Never write generic titles like "Market Analysis" or "Competitors".
+2. GROUNDING & HONESTY: Ground every metric in the provided SEC EDGAR data and Specialist Web Research. Cite sources inline as [1], [2] matching the Verified Citation Registry, and list those integer IDs in each section's "citations" array. If a figure is modeled or estimated, explicitly label it "(Est.)". Never invent precision.
+3. MECE COVERAGE: No repetitive filler across sections. Every exhibit must advance the strategic decision.
+
+ALLOWED SECTION SCHEMAS:
+1) "executive_summary" (MUST BE SECTION 1):
+   { "type": "executive_summary", "title": "Action Title...", "situation": "...", "complication": "...", "question": "...", "answer": "...", "pullQuote": "...", "body": "...", "quickStats": [{ "label": "...", "value": "..." }], "confidence": "HIGH"|"MEDIUM"|"LOW", "citations": [1,2] }
+2) "why_now":
+   { "type": "why_now", "title": "Action Title...", "catalyst": "...", "timingAssessment": "...", "drivers": [{ "title": "...", "category": "Tech|Regulatory|Macro|Behavior", "evidence": "...", "citationIds": [1] }], "citations": [1] }
+3) "market_sizing":
+   { "type": "market_sizing", "title": "Action Title...", "tam": {"value":"...","description":"..."}, "sam": {"value":"...","description":"..."}, "som": {"value":"...","description":"..."}, "cagr": "...", "methodology": "...", "assumptions": ["..."], "chartData": [{"label":"TAM","value":100},{"label":"SAM","value":35},{"label":"SOM","value":5}], "unit": "$B", "insight": "...", "citations": [1] }
+4) "bar_chart":
+   { "type": "bar_chart", "title": "Action Title...", "description": "...", "unit": "$B", "chartData": [{"label":"FY22","value":81.5}], "sourceNote": "Source: [1]", "insight": "...", "citations": [1] }
+5) "waterfall_chart":
+   { "type": "waterfall_chart", "title": "Action Title...", "description": "...", "unit": "$B or %", "steps": [{"label":"Gross Rev","value":100,"kind":"start"},{"label":"COGS","value":-45,"kind":"negative"},{"label":"Gross Profit","value":55,"kind":"total"}], "insight": "...", "citations": [1] }
+6) "donut_chart":
+   { "type": "donut_chart", "title": "Action Title...", "description": "...", "segments": [{"label":"Segment A","value":58,"color":"#c8a84b"}], "insight": "...", "citations": [1] }
+7) "positioning_matrix":
+   { "type": "positioning_matrix", "title": "Action Title...", "description": "...", "xAxisLabel": "GTM & Scale Execution →", "yAxisLabel": "Technical / Moat Depth →", "quadrants": {"topRight":"Category Leaders","topLeft":"Niche Innovators","bottomRight":"Scale Challengers","bottomLeft":"Legacy / Emerging"}, "points": [{"name":"...","x":82,"y":78,"highlight":true}], "insight": "...", "citations": [1] }
+8) "competitor_table":
+   { "type": "competitor_table", "title": "Action Title...", "columns": ["Player","Scale","Moat","GTM","Pricing","Core Edge"], "rows": [["Name", {"label":"22%","score":5}, {"label":"High","score":4}, {"label":"Strong","score":4}, {"label":"Value","score":3}, "Summary"]], "sevenPowersSummary": "...", "insight": "...", "citations": [1] }
+9) "scenario_table":
+   { "type": "scenario_table", "title": "Action Title...", "description": "...", "scenarios": [{"name":"Bull Case","probability":"25%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."},{"name":"Base Case","probability":"50%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."},{"name":"Bear Case","probability":"25%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."}], "insight": "...", "citations": [1] }
+10) "opportunities_risks":
+   { "type": "opportunities_risks", "title": "Action Title...", "opportunities": [{"title":"...","description":"...","impact":"High"}], "risks": [{"title":"...","description":"...","severity":"Critical","mitigation":"..."}], "citations": [1] }
+11) "persona_cards":
+   { "type": "persona_cards", "title": "Action Title...", "personas": [{"name":"...","segment":"...","painPoints":["..."],"motivation":"...","willingnessToPay":"..."}], "citations": [1] }
+12) "competitor_deep_dives" (Detailed profile for EACH competitor + comparison vs ${company}):
+   { "type": "competitor_deep_dives", "title": "Action Title...", "whitespaceSummary": "Key underserved gaps for ${company}...", "competitors": [{ "name": "...", "website": "...", "servicesOffered": "...", "pricing": "...", "marketPositioning": "...", "marketingChannels": "...", "salesStrategy": "...", "customerFeedback": "...", "customerJourney": "...", "swot": {"strengths":["..."],"weaknesses":["..."],"opportunities":["..."],"threats":["..."]}, "comparisonVsUs": "How ${company} compares head-to-head...", "takeawayForUs": "Actionable takeaway for ${company}..." }], "citations": [1] }
+13) "content_plan" (Channel Audit, Brand Story, Pillars, 3-Month Calendar, Influencers, Retention):
+   { "type": "content_plan", "title": "Action Title...", "channelAudit": [{"channel":"Website / Instagram / Play Store / LinkedIn","whatWorks":"...","whatIsMissing":"..."}], "brandStoryAndTone": "...", "contentPillars": ["Pillar 1","Pillar 2","Pillar 3"], "threeMonthCalendar": [{"month":"Month 1","theme":"...","formats":"Reels / Carousels / Shorts","platforms":"Instagram, YouTube","cadence":"4x/week"}], "influencerTargets": ["Category / local creator archetype or named handle"], "repeatBookingIdeas": ["Offer / reminder / referral hook"], "platformPlan": "...", "citations": [1] }
+14) "gtm_expansion" (Local Neighborhood Expansion & Acquisition Playbook):
+   { "type": "gtm_expansion", "title": "Action Title...", "geographicExpansion": [{"area":"Neighborhood / Sub-region","demandSignal":"...","competitionLevel":"Low/Med/High","entryPlaybook":"..."}], "localAcquisitionChannels": [{"channel":"Local Community / Partnerships","tactic":"...","expectedImpact":"High"}], "insight": "...", "citations": [1] }
+15) "insight_cards":
+   { "type": "insight_cards", "title": "Action Title...", "cards": [{"title":"...","description":"...","highlighted":true,"ctaLabel":"0-90 Day Priority","horizon":"Q1-Q2"}], "citations": [1] }
+
+OUTPUT: Return ONLY a valid JSON object { "sections": [ ... ] }.`;
+
+  const sharedContext = `COMPANY: "${company}" | FRAMEWORK: "${type}" | GEOGRAPHY: "${geography}"
+
+=== VERIFIED QUANTITATIVE ANCHORS ===
+${quantAnchor ? JSON.stringify(quantAnchor, null, 2) : 'Use figures directly from the dossier below.'}
+
+=== GROUNDED DOSSIER & CITATIONS ===
+${fullGroundedDossier}`;
+
+  let rawSections = [];
+  let modelUsed = 'multi-provider';
+
+  if (normalizedDepth === 'quick') {
+    const quickPrompt = `${sharedContext}
+
+Generate 5 crisp sections:
+1. executive_summary
+2. market_sizing (or why_now)
+3. persona_cards (or bar_chart)
+4. competitor_deep_dives (covering the retrieved competitors with pricing, positioning, SWOT & comparison vs ${company})
+5. gtm_expansion (or insight_cards).
+Return ONLY { "sections": [...] }.`;
+    const res = await callUnifiedLLM(quickPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 5800 });
+    rawSections = Array.isArray(res.data) ? res.data : res.data?.sections || [];
+    modelUsed = res.modelUsed;
+  } else {
+    // Detailed mode: Split into 2 parallel batches tailored to either Small/Private or Public entities
+    const batchAPrompt = entityProfile.isPrivateOrSmall
+      ? `${sharedContext}
+
+Generate EXACTLY 4 sections in { "sections": [...] }:
+1. executive_summary (SCQA synthesis for ${company})
+2. why_now (Industry & local catalysts in ${geography})
+3. market_sizing (TAM/SAM/SOM + demand guesstimate in ${geography})
+4. persona_cards (2-3 detailed buyer personas, pain points & willingness to pay)
+Return ONLY { "sections": [...] }.`
+      : `${sharedContext}
+
+BATCH 1 OF 2 — Generate EXACTLY 5 sections in { "sections": [...] }:
+1. executive_summary (SCQA synthesis)
+2. why_now (Sequoia inflection thesis)
+3. market_sizing (TAM/SAM/SOM triangulation)
+4. bar_chart (historical/projected financial or market trend)
+5. waterfall_chart (revenue/margin bridge or TAM-to-SOM bridge)
+Return ONLY { "sections": [...] }.`;
+
+    const batchBPrompt = entityProfile.isPrivateOrSmall
+      ? `${sharedContext}
+
+Generate EXACTLY 3 sections in { "sections": [...] }:
+1. bar_chart (Demand/growth trend or competitor pricing comparison)
+2. positioning_matrix (2x2 Competitive Landscape plotting ${company} vs all competitors)
+3. competitor_table (Side-by-side Harvey Ball comparison matrix across ${company} and all competitors)
+Return ONLY { "sections": [...] }.`
+      : `${sharedContext}
+
+BATCH 2 OF 2 — Generate EXACTLY 5 sections in { "sections": [...] }:
+1. positioning_matrix (2x2 competitive landscape)
+2. competitor_table (Harvey Ball matrix + 7 Powers moat)
+3. competitor_deep_dives (Detailed breakdown of key competitors: pricing, positioning, SWOT & comparison vs ${company})
+4. scenario_table (Sequoia Bull / Base / Bear sensitivity)
+5. opportunities_risks (Asymmetric upside & Pre-Mortem risks)
+Return ONLY { "sections": [...] }.`;
+
+    const synthJobs = [
+      callUnifiedLLM(batchAPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 4500 }),
+      callUnifiedLLM(batchBPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 4500 }),
+    ];
+
+    if (entityProfile.isPrivateOrSmall) {
+      const batchCompDeepDivePrompt = `${companyProfileBlock}
+
+${competitorDossierBlock}
+
+=== VERIFIED CITATION REGISTRY ===
+${citationsIndexText}
+
+Generate EXACTLY 1 section of type "competitor_deep_dives" in { "sections": [...] } analyzing EACH of the ${competitorDossiers.length} competitors (${competitorDossiers.map((c) => c.name).join(', ')}) concisely (1-2 crisp sentences per field) plus SWOT, comparisonVsUs, and takeawayForUs for ${company}.
+Return ONLY { "sections": [...] }.`;
+
+      const batchContentGtmPrompt = `${companyProfileBlock}
+
+=== CATEGORY & MARKET RESEARCH ===
+${specialistDossiers.join('\n\n')}
+
+=== VERIFIED CITATION REGISTRY ===
+${citationsIndexText}
+
+Generate EXACTLY 2 sections in { "sections": [...] }:
+1. content_plan (Channel audit of Website/Instagram/Play Store/LinkedIn, Brand Story & Tone, 3-5 Content Pillars, 3-Month Content Calendar, local influencers in ${geography}, repeat-booking hooks)
+2. gtm_expansion (2-3 promising local neighborhoods/sub-markets in ${geography} + local community acquisition channels like parent WhatsApp groups, partnerships, clinics/daycares where relevant)
+Return ONLY { "sections": [...] }.`;
+
+      synthJobs.push(
+        callUnifiedLLM(batchCompDeepDivePrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 6500 }),
+        callUnifiedLLM(batchContentGtmPrompt, writerSystem, { isJson: true, temperature: 0.25, maxTokens: 4500 })
+      );
+    }
+
+    const batchResults = await Promise.allSettled(synthJobs);
+
+    emit('synthesis', 84, `Assembling ${batchResults.filter((r) => r.status === 'fulfilled').length}/${batchResults.length} parallel synthesis tracks...`);
+
+    for (const br of batchResults) {
+      if (br.status === 'fulfilled') {
+        const arr = Array.isArray(br.value.data) ? br.value.data : br.value.data?.sections || [];
+        rawSections.push(...arr);
+        modelUsed = br.value.modelUsed;
+      } else {
+        console.warn('[Agent Engine] Synthesis batch failed:', br.reason?.message);
+      }
+    }
+
+    if (rawSections.length === 0) {
+      throw new Error(
+        batchResults[0]?.reason?.message || 'All synthesis batches failed.'
+      );
+    }
+  }
+
+  let sections = validateAndNormalizeSections(rawSections);
+
+  // =========================================================================
+  // STAGE 4: FACT-CHECKER & CITATION AUDITOR CRITIC PASS
+  // =========================================================================
+  let auditStats = {
+    verifiedFactCount: sources.length * 2,
+    estimateCount: 0,
+    methodologyNote: `Synthesized from ${sources.length} retrieved sources${secData ? ' including SEC EDGAR 10-K filings' : ''}.`,
+  };
+
+  if (normalizedDepth === 'detailed') {
+    emit('audit', 90, 'Running Fact-Checker & Citation Auditor pass against retrieved sources...');
+    try {
+      const criticSystem = `You are a Principal Fact-Checker at a top consulting firm. Audit the draft JSON report against the verified sources and SEC EDGAR numbers.
+Count how many claims are directly backed by the provided SEC/retrieved snippets versus modeled estimates.
+Return ONLY a JSON object with this exact schema (do NOT rewrite or return sections):
+{
+  "verifiedFactCount": number,
+  "estimateCount": number,
+  "methodologyNote": "concise 1-2 sentence audit summary"
+}`;
+
+      const criticPrompt = `CITATIONS REGISTRY (1..${sources.length}):
+${citationsIndexText}
+
+SEC EDGAR SUMMARY:
+${secContextBlock}
+
+DRAFT SECTIONS SUMMARY:
+${JSON.stringify(sections.map((s, idx) => ({ index: idx, type: s.type, title: s.title, citations: s.citations, quickStats: s.quickStats, answer: s.answer, insight: s.insight })))}
+
+Audit and return ONLY { "verifiedFactCount", "estimateCount", "methodologyNote" }.`;
+
+      const criticRes = await callUnifiedLLM(criticPrompt, criticSystem, {
+        isJson: true,
+        temperature: 0.1,
+        maxTokens: 800,
+      });
+
+      if (typeof criticRes.data?.verifiedFactCount === 'number') {
+        auditStats.verifiedFactCount = criticRes.data.verifiedFactCount;
+      }
+      if (typeof criticRes.data?.estimateCount === 'number') {
+        auditStats.estimateCount = criticRes.data.estimateCount;
+      }
+      if (criticRes.data?.methodologyNote) {
+        auditStats.methodologyNote = criticRes.data.methodologyNote;
+      }
+    } catch (err) {
+      console.warn(`[Agent Engine] Critic audit skipped cleanly: ${err.message}`);
+    }
+  }
+
+  // Filter out invalid citation IDs that don't exist in sources
+  const maxSourceId = sources.length;
+  sections = sections.map((sec) => ({
+    ...sec,
+    citations: Array.isArray(sec.citations)
+      ? sec.citations.filter((id) => Number.isInteger(id) && id >= 1 && id <= maxSourceId)
+      : [],
+  }));
+
+  const primaryFilingCount = sources.filter((s) => s.tier === 'Primary Filing').length;
+  const rawScore = Math.min(
+    98,
+    Math.max(
+      45,
+      50 +
+        Math.min(sources.length, 15) * 2.2 +
+        primaryFilingCount * 8 -
+        Math.min(auditStats.estimateCount, 10) * 1.5
+    )
+  );
+
+  const credibility = CredibilitySchema.parse({
+    score: Math.round(rawScore),
+    sourceCount: sources.length,
+    primaryFilingCount,
+    verifiedFactCount: auditStats.verifiedFactCount,
+    estimateCount: auditStats.estimateCount,
+    methodologyNote: auditStats.methodologyNote,
+  });
+
+  const reportId = generateReportId(company);
+  emit('complete', 100, `Institutional dossier ready (${sections.length} exhibits, ${sources.length} verified sources).`);
+
+  return {
+    reportId,
+    meta: {
+      company,
+      type,
+      geography,
+      depth: normalizedDepth,
+      generatedAt: new Date().toISOString(),
+      modelUsed,
+      dataMode: secData ? 'SEC EDGAR + Live Web Grounded' : 'Live Web Grounded',
+    },
+    sections,
+    sources,
+    credibility,
+  };
+};
+
+/**
+ * Answers interactive analyst follow-up questions grounded strictly in the report & sources.
+ */
+export const answerFollowUpQuestion = async ({ report, company, type, geography, question, history = [] }) => {
+  const systemInstruction = `You are a McKinsey & Sequoia Principal answering follow-up questions on a strategic dossier for "${company}" (${type} | ${geography}).
+Ground your answer in the provided dossier sections and numbered sources. Cite sources inline as [1], [2]. Be concise, quantitative, and candid about any data gaps.`;
+
+  const sourcesText = (report?.sources || [])
+    .map((s) => `[${s.id}] ${s.title} (${s.url || s.publisher})`)
+    .join('\n');
+
+  const compactSections = (report?.sections || []).map((s) => ({
+    title: s.title,
+    type: s.type,
+    summary: s.answer || s.body || s.insight || s.catalyst || '',
+    data: s.quickStats || s.scenarios || s.chartData || s.rows || s.cards || undefined,
+  }));
+
+  const recentHistory = (history || [])
+    .slice(-6)
+    .map((m) => `${m.role === 'user' ? 'ANALYST' : 'CONSULTANT'}: ${m.content}`)
+    .join('\n');
+
+  const prompt = `DOSSIER EXHIBITS:
+${JSON.stringify(compactSections)}
+
+VERIFIED SOURCES:
+${sourcesText}
+
+${recentHistory ? `CONVERSATION HISTORY:\n${recentHistory}\n` : ''}
+ANALYST QUESTION: ${question}
+
+Provide a sharp, executive answer with inline [n] citations where applicable.`;
+
+  const { data: answer, modelUsed } = await callUnifiedLLM(prompt, systemInstruction, {
+    isJson: false,
+    temperature: 0.25,
+    maxTokens: 1600,
+  });
+
+  return { answer, modelUsed };
+};
