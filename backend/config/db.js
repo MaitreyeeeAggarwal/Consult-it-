@@ -7,8 +7,26 @@ import dotenv from 'dotenv';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
 
-const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
-const supabaseKey = (process.env.SUPABASE_KEY || '').trim();
+const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+const supabaseKey = (
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  ''
+).trim();
+
+const activeUrlVar = process.env.SUPABASE_URL
+  ? 'SUPABASE_URL'
+  : process.env.NEXT_PUBLIC_SUPABASE_URL
+  ? 'NEXT_PUBLIC_SUPABASE_URL'
+  : null;
+const activeKeyVar = process.env.SUPABASE_SERVICE_ROLE_KEY
+  ? 'SUPABASE_SERVICE_ROLE_KEY'
+  : process.env.SUPABASE_KEY
+  ? 'SUPABASE_KEY'
+  : process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+  ? 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'
+  : null;
 
 export const isSupabaseConfigured = Boolean(
   supabaseUrl &&
@@ -20,6 +38,8 @@ export const isSupabaseConfigured = Boolean(
 
 if (!isSupabaseConfigured) {
   console.warn('[DB] Missing or invalid Supabase credentials in .env file!');
+} else {
+  console.log(`[DB] Supabase configured using ${activeUrlVar} and ${activeKeyVar}.`);
 }
 
 export const supabase = createClient(
@@ -100,12 +120,15 @@ export async function checkSupabaseHealth() {
   try {
     const { error } = await supabase.from('reports').select('id').limit(1);
     if (error) {
+      const isMissingTable = error.code === 'PGRST205' || String(error.message || '').includes('schema cache');
       return {
         ok: false,
-        status: 'QUERY_FAILED',
+        status: isMissingTable ? 'MISSING_SCHEMA' : 'QUERY_FAILED',
         host,
         code: error.code || 'DB_ERROR',
-        error: error.message,
+        error: isMissingTable
+          ? "Table 'public.reports' does not exist in this Supabase project yet. Run backend/supabase/schema.sql in the Supabase SQL Editor."
+          : error.message,
       };
     }
     return { ok: true, status: 'HEALTHY', host };
