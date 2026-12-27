@@ -12,6 +12,7 @@ import {
 import {
   validateAndNormalizeSections,
   CredibilitySchema,
+  PublicationGateSchema,
 } from './reportSchemas.js';
 import { callUnifiedLLM } from './llmRouter.js';
 import { verifyReportClaims } from './claimVerificationService.js';
@@ -451,6 +452,9 @@ ${fullGroundedDossier}`;
   let rawSections = [];
   let modelUsed = 'multi-provider';
   let strategicOptionsExhibit = null;
+  let synthesisTotalBatches = 1;
+  let synthesisFailedBatches = 0;
+  let strategicOptionsFailed = false;
 
   const strategicOptionsPromise = generateStrategicOptionsExhibit({
     company,
@@ -561,9 +565,15 @@ Return ONLY { "sections": [...] }.`;
 
     if (stratSettled[0]?.status === 'fulfilled' && stratSettled[0].value) {
       strategicOptionsExhibit = stratSettled[0].value;
+    } else if (stratSettled[0]?.status === 'rejected') {
+      strategicOptionsFailed = true;
+      console.warn('[Agent Engine] Strategic options batch failed:', stratSettled[0].reason?.message);
     }
 
-    emit('synthesis', 84, `Assembling ${batchResults.filter((r) => r.status === 'fulfilled').length}/${batchResults.length} parallel synthesis tracks...`);
+    synthesisTotalBatches = batchResults.length;
+    synthesisFailedBatches = batchResults.filter((r) => r.status === 'rejected').length;
+
+    emit('synthesis', 84, `Assembling ${synthesisTotalBatches - synthesisFailedBatches}/${synthesisTotalBatches} parallel synthesis tracks...`);
 
     for (const br of batchResults) {
       if (br.status === 'fulfilled') {
@@ -605,22 +615,46 @@ Return ONLY { "sections": [...] }.`;
       : [],
   }));
 
+  // Determine explicit RESEARCH_STATUS from retrieval + synthesis batch outcomes
+  const researchWarnings = [];
+  if (synthesisFailedBatches > 0) {
+    researchWarnings.push(`${synthesisFailedBatches}/${synthesisTotalBatches} synthesis batch(es) failed during report generation.`);
+  }
+  if (strategicOptionsFailed) {
+    researchWarnings.push('Strategic options & decision matrix batch failed to generate.');
+  }
+  const researchStatus =
+    sections.length === 0
+      ? 'FAILED'
+      : synthesisFailedBatches > 0 || strategicOptionsFailed
+      ? 'PARTIAL'
+      : 'SUCCESS';
+
   // =========================================================================
   // STAGE 4: CLAIM EXTRACTION, SOURCE VERIFICATION & CONTRADICTION DETECTION
   // =========================================================================
   emit('audit', 90, 'Extracting material claims, verifying source passages & checking contradictions...');
 
   let verificationResult = {
+    auditStatus: 'NOT_RUN',
     claims: [],
     contradictions: [],
+    batchErrors: [],
     stats: {
       totalClaims: 0,
+      extractedClaimsCount: 0,
       verifiedCount: 0,
       partiallySupportedCount: 0,
       estimatedCount: 0,
       disputedCount: 0,
       unsupportedCount: 0,
+      unverifiedCount: 0,
       contradictionCount: 0,
+      totalBatches: 0,
+      succeededBatches: 0,
+      failedBatches: 0,
+      extractionMode: 'none',
+      contradictionScanStatus: 'skipped',
     },
   };
 
@@ -633,33 +667,46 @@ Return ONLY { "sections": [...] }.`;
       onProgress: (msg) => emit('audit', 94, msg),
     });
   } catch (err) {
-    console.warn(`[Agent Engine] Claim verification pass fallback: ${err.message}`);
+    const errKind = err?.kind || 'ERROR';
+    const errMsg = `[${errKind}] ${err?.message || 'Unknown audit failure'}`;
+    console.error(`[Agent Engine] Claim verification pass FAILED: ${errMsg}`);
+    verificationResult.auditStatus = 'FAILED';
+    verificationResult.batchErrors = [errMsg];
   }
 
-  const { claims, contradictions, stats } = verificationResult;
+  const { claims, contradictions, stats, batchErrors = [] } = verificationResult;
+  const auditStatus = verificationResult.auditStatus || 'NOT_RUN';
   const primaryFilingCount = sources.filter((s) => s.tier === 'Primary Filing').length;
 
-  const verifiedWeight = stats.verifiedCount + stats.partiallySupportedCount * 0.55;
-  const verifiableDenominator = Math.max(1, stats.totalClaims - stats.estimatedCount);
-  const verificationRatio = stats.totalClaims > 0 ? verifiedWeight / verifiableDenominator : 0.7;
-
-  const rawScore = Math.min(
-    98,
-    Math.max(
-      35,
-      45 +
-        verificationRatio * 35 +
-        Math.min(sources.length, 12) * 1.2 +
-        primaryFilingCount * 4 -
-        stats.unsupportedCount * 2.5 -
-        stats.disputedCount * 3
-    )
-  );
+  // Never fake a passing verification ratio when audit failed or did not run
+  let rawScore = 30;
+  if (auditStatus === 'PASSED' || auditStatus === 'PARTIAL') {
+    const verifiedWeight = stats.verifiedCount + stats.partiallySupportedCount * 0.55;
+    const verifiableDenominator = Math.max(1, stats.totalClaims - stats.estimatedCount);
+    const verificationRatio = stats.totalClaims > 0 ? verifiedWeight / verifiableDenominator : 0;
+    rawScore =
+      40 +
+      verificationRatio * 38 +
+      Math.min(sources.length, 12) * 1.2 +
+      primaryFilingCount * 4 -
+      stats.unsupportedCount * 2.5 -
+      stats.unverifiedCount * 2.5 -
+      stats.disputedCount * 3 -
+      (auditStatus === 'PARTIAL' ? 12 : 0);
+    rawScore = Math.min(auditStatus === 'PARTIAL' ? 79 : 98, Math.max(20, rawScore));
+  } else {
+    // Audit FAILED or NOT_RUN -> cap score honestly below passing threshold
+    rawScore = Math.min(49, Math.max(15, 25 + Math.min(sources.length, 10) * 1.5 + primaryFilingCount * 4));
+  }
 
   const methodologyNote =
-    stats.totalClaims > 0
-      ? `Audited ${stats.totalClaims} material claims across ${sources.length} retrieved sources: ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates/assumptions, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported.`
-      : `Synthesized from ${sources.length} retrieved sources${secData ? ' including SEC EDGAR 10-K filings' : ''}.`;
+    auditStatus === 'FAILED'
+      ? `Audit FAILED (${batchErrors[0] || 'verification pipeline error'}). Claims could not be independently verified.`
+      : auditStatus === 'NOT_RUN'
+      ? 'Claim verification audit did not run (no extractable claims or sources).'
+      : auditStatus === 'PARTIAL'
+      ? `Audit PARTIAL: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partial, ${stats.estimatedCount} est., ${stats.unverifiedCount} unverified (${stats.failedBatches}/${stats.totalBatches} batch(es) failed, extraction=${stats.extractionMode}, contradictionScan=${stats.contradictionScanStatus}).`
+      : `Audit PASSED: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported.`;
 
   const credibility = CredibilitySchema.parse({
     score: Math.round(rawScore),
@@ -669,23 +716,51 @@ Return ONLY { "sections": [...] }.`;
     estimateCount: stats.estimatedCount,
     methodologyNote,
     totalClaims: stats.totalClaims,
+    extractedClaimsCount: stats.extractedClaimsCount ?? stats.totalClaims,
     verifiedCount: stats.verifiedCount,
     partiallySupportedCount: stats.partiallySupportedCount,
     estimatedCount: stats.estimatedCount,
     disputedCount: stats.disputedCount,
     unsupportedCount: stats.unsupportedCount,
+    unverifiedCount: stats.unverifiedCount ?? 0,
     contradictionCount: stats.contradictionCount,
+    totalBatches: stats.totalBatches ?? 0,
+    succeededBatches: stats.succeededBatches ?? 0,
+    failedBatches: stats.failedBatches ?? 0,
+    extractionMode: stats.extractionMode ?? 'llm',
+    contradictionScanStatus: stats.contradictionScanStatus ?? 'passed',
+    auditStatus,
+  });
+
+  // =========================================================================
+  // STAGE 5: FINAL PUBLICATION GATE
+  // =========================================================================
+  const publicationGate = runPublicationGate({
+    sections,
+    sources,
+    claims,
+    contradictions,
+    financialValidation,
+    researchStatus,
+    auditStatus,
+    researchWarnings,
+    auditErrors: batchErrors,
   });
 
   const reportId = generateReportId(company);
+  const statusSummary = `research=${researchStatus}, audit=${auditStatus}, gate=${publicationGate.decision}`;
   emit(
     'complete',
     100,
-    `Institutional dossier ready (${sections.length} exhibits, ${stats.totalClaims} audited claims, ${sources.length} sources).`
+    `Pipeline finished (${statusSummary}) — ${sections.length} exhibits, ${stats.verifiedCount}/${stats.extractedClaimsCount} verified claims, ${sources.length} sources.`
   );
 
   return {
     reportId,
+    research_status: researchStatus,
+    audit_status: auditStatus,
+    persistence_status: 'PENDING',
+    publicationGate,
     meta: {
       company,
       type,
@@ -694,16 +769,128 @@ Return ONLY { "sections": [...] }.`;
       generatedAt: new Date().toISOString(),
       modelUsed,
       dataMode: secData ? 'SEC EDGAR + Live Web Grounded' : 'Live Web Grounded',
+      research_status: researchStatus,
+      audit_status: auditStatus,
+      persistence_status: 'PENDING',
     },
     sections,
     sources,
     claims,
     contradictions,
+    auditErrors: batchErrors,
     calculationModels: calculated.calculationModels,
     financialValidation,
     credibility,
   };
 };
+
+/**
+ * Final Publication Gate (Priority 5):
+ * Rechecks the assembled report after synthesis, chart locking, verification,
+ * and contradiction detection. Blocks publication when unresolved critical issues exist.
+ */
+export function runPublicationGate({
+  sections = [],
+  sources = [],
+  claims = [],
+  contradictions = [],
+  financialValidation = null,
+  researchStatus = 'SUCCESS',
+  auditStatus = 'NOT_RUN',
+  researchWarnings = [],
+  auditErrors = [],
+} = {}) {
+  const blockingIssues = [];
+  const warnings = [...researchWarnings];
+
+  // 1. Structural completeness
+  if (!Array.isArray(sections) || sections.length === 0) {
+    blockingIssues.push('Report contains 0 synthesized sections.');
+  }
+  if (!Array.isArray(sources) || sources.length === 0) {
+    blockingIssues.push('Report contains 0 verified external sources.');
+  }
+
+  // 2. Citation integrity check on final assembled sections
+  const maxSourceId = sources.length;
+  let invalidCitationCount = 0;
+  for (const sec of sections) {
+    for (const id of sec?.citations || []) {
+      if (!Number.isInteger(id) || id < 1 || id > maxSourceId) {
+        invalidCitationCount += 1;
+      }
+    }
+  }
+  if (invalidCitationCount > 0) {
+    blockingIssues.push(`Found ${invalidCitationCount} dangling citation ID(s) outside registry 1..${maxSourceId}.`);
+  }
+
+  // 3. Financial validation check
+  if (financialValidation?.status === 'failed' && (financialValidation.failedCount || 0) > 0) {
+    blockingIssues.push(
+      `Financial validation failed (${financialValidation.failedCount} failed check(s)).`
+    );
+  } else if (financialValidation?.status === 'passed_with_warnings') {
+    warnings.push(
+      `Financial validation passed with ${financialValidation.warningCount || 0} warning(s).`
+    );
+  }
+
+  // 4. Audit status check (fail safely!)
+  if (auditStatus === 'FAILED') {
+    blockingIssues.push(`Claim-verification audit FAILED${auditErrors[0] ? `: ${auditErrors[0]}` : '.'}`);
+  } else if (auditStatus === 'NOT_RUN') {
+    warnings.push('Claim-verification audit did not run.');
+  } else if (auditStatus === 'PARTIAL') {
+    warnings.push(
+      `Claim-verification audit is PARTIAL${auditErrors[0] ? ` (${auditErrors[0]})` : ''}; some claims remain unverified.`
+    );
+  }
+
+  // 5. High-severity unresolved contradictions
+  const highSeverityConflicts = (contradictions || []).filter((c) => c.severity === 'high');
+  if (highSeverityConflicts.length > 0) {
+    blockingIssues.push(
+      `Detected ${highSeverityConflicts.length} unresolved high-severity source contradiction(s).`
+    );
+  } else if ((contradictions || []).length > 0) {
+    warnings.push(`Detected ${contradictions.length} source contradiction(s) requiring analyst review.`);
+  }
+
+  // 6. Research status
+  if (researchStatus === 'FAILED') {
+    blockingIssues.push('Research synthesis status is FAILED.');
+  } else if (researchStatus === 'PARTIAL') {
+    warnings.push('One or more research/synthesis tracks did not complete.');
+  }
+
+  // 7. Unsupported claim ratio warning (for audited reports)
+  const verifiableClaims = (claims || []).filter((c) => c.confidence !== 'estimated');
+  if (verifiableClaims.length >= 4 && auditStatus !== 'FAILED') {
+    const unsupportedRatio =
+      verifiableClaims.filter((c) => c.confidence === 'unsupported').length / verifiableClaims.length;
+    if (unsupportedRatio > 0.5) {
+      warnings.push(
+        `${Math.round(unsupportedRatio * 100)}% of non-estimate claims could not be verified against retrieved passages.`
+      );
+    }
+  }
+
+  const decision =
+    blockingIssues.length > 0
+      ? 'BLOCK'
+      : warnings.length > 0
+      ? 'PUBLISH_WITH_WARNINGS'
+      : 'PUBLISH';
+
+  return PublicationGateSchema.parse({
+    decision,
+    passed: decision !== 'BLOCK',
+    blockingIssues,
+    warnings,
+    checkedAt: new Date().toISOString(),
+  });
+}
 
 /**
  * Answers interactive analyst follow-up questions grounded strictly in the report & sources.

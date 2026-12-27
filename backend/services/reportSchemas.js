@@ -627,6 +627,18 @@ export const FinancialValidationSchema = z.object({
   blockedCalculations: z.array(z.string()).optional().default([]),
 });
 
+export const ResearchStatusEnum = z.enum(['SUCCESS', 'PARTIAL', 'FAILED']);
+export const AuditStatusEnum = z.enum(['PASSED', 'PARTIAL', 'FAILED', 'NOT_RUN']);
+export const PersistenceStatusEnum = z.enum(['SAVED', 'PENDING', 'FAILED']);
+
+export const PublicationGateSchema = z.object({
+  decision: z.enum(['PUBLISH', 'PUBLISH_WITH_WARNINGS', 'BLOCK']),
+  passed: z.boolean(),
+  blockingIssues: z.array(z.string()).default([]),
+  warnings: z.array(z.string()).default([]),
+  checkedAt: z.string(),
+});
+
 export const CredibilitySchema = z.object({
   score: z.number().min(0).max(100),
   sourceCount: z.number().int().nonnegative(),
@@ -635,12 +647,20 @@ export const CredibilitySchema = z.object({
   estimateCount: z.number().int().nonnegative(),
   methodologyNote: z.string(),
   totalClaims: z.number().int().nonnegative().optional().default(0),
+  extractedClaimsCount: z.number().int().nonnegative().optional().default(0),
   verifiedCount: z.number().int().nonnegative().optional().default(0),
   partiallySupportedCount: z.number().int().nonnegative().optional().default(0),
   estimatedCount: z.number().int().nonnegative().optional().default(0),
   disputedCount: z.number().int().nonnegative().optional().default(0),
   unsupportedCount: z.number().int().nonnegative().optional().default(0),
+  unverifiedCount: z.number().int().nonnegative().optional().default(0),
   contradictionCount: z.number().int().nonnegative().optional().default(0),
+  totalBatches: z.number().int().nonnegative().optional().default(0),
+  succeededBatches: z.number().int().nonnegative().optional().default(0),
+  failedBatches: z.number().int().nonnegative().optional().default(0),
+  extractionMode: z.enum(['llm', 'fallback', 'none']).optional().default('llm'),
+  contradictionScanStatus: z.enum(['passed', 'failed', 'skipped']).optional().default('passed'),
+  auditStatus: AuditStatusEnum.optional().default('NOT_RUN'),
 });
 
 /**

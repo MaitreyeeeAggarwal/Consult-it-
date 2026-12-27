@@ -306,16 +306,67 @@ function renderSectionHtmlForWord(sec, idx, chartImg) {
   return `${header}${bodyHtml}`;
 }
 
-export async function exportReportAsWord({ report, company, type, geography, reportId, printRootEl }) {
+export async function exportReportAsWord({ report, company, type, geography, reportId, persistenceStatus, printRootEl }) {
   const chartImages = await collectSectionChartImages(printRootEl);
   const sectionsHtml = (report?.sections || [])
     .map((sec, idx) => renderSectionHtmlForWord(sec, idx, chartImages.get(idx)))
     .join('\n');
 
-  const credScore =
-    typeof report?.credibility === 'object' ? report.credibility.score : report?.credibility || 85;
-  const credNote =
-    typeof report?.credibility === 'object' ? report.credibility.methodologyNote : '';
+  const cred = report?.credibility && typeof report.credibility === 'object' ? report.credibility : null;
+  const credScore = cred ? cred.score : report?.credibility || 85;
+  const credNote = cred ? cred.methodologyNote : '';
+  const gate = report?.publicationGate || null;
+  const fv = report?.financialValidation || null;
+
+  const verificationSummaryHtml = `
+    <div style="margin-top:24px;border-top:2px solid #0b253a;padding-top:12px;">
+      <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;margin-bottom:8px;">Research Verification, Statuses &amp; Publication Gate</h2>
+      <table style="width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:10px;">
+        <tr>
+          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Research Status</strong><br/>${escapeHtml(report?.research_status || 'N/A')}</td>
+          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Audit Status</strong><br/>${escapeHtml(report?.audit_status || cred?.auditStatus || 'NOT_RUN')}</td>
+          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Save Status</strong><br/>${escapeHtml(persistenceStatus || report?.persistence_status || 'PENDING')}</td>
+          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Publication Gate</strong><br/>${escapeHtml(gate?.decision || 'N/A')}</td>
+        </tr>
+      </table>
+      ${gate?.blockingIssues?.length ? `<p style="font-size:9pt;color:#991b1b;background:#fef2f2;padding:8px;border:1px solid #fecaca;"><strong>Blocking Issues:</strong> ${escapeHtml(gate.blockingIssues.join(' · '))}</p>` : ''}
+      ${gate?.warnings?.length ? `<p style="font-size:9pt;color:#92400e;background:#fffbeb;padding:8px;border:1px solid #fde68a;"><strong>Warnings:</strong> ${escapeHtml(gate.warnings.join(' · '))}</p>` : ''}
+      ${cred ? `<p style="font-size:9pt;color:#374151;"><strong>Audit Score: ${credScore}%</strong> — ${escapeHtml(credNote)}<br/>
+        Extracted: <strong>${cred.extractedClaimsCount ?? (report?.claims || []).length}</strong> |
+        Verified: <strong>${cred.verifiedCount ?? 0}</strong> |
+        Partial: <strong>${cred.partiallySupportedCount ?? 0}</strong> |
+        Estimated: <strong>${cred.estimatedCount ?? 0}</strong> |
+        Disputed: <strong>${cred.disputedCount ?? 0}</strong> |
+        Unsupported: <strong>${cred.unsupportedCount ?? 0}</strong> |
+        Unverified (failed batch): <strong>${cred.unverifiedCount ?? 0}</strong> |
+        Batches: <strong>${cred.succeededBatches ?? 0}/${cred.totalBatches ?? 0}</strong>
+      </p>` : ''}
+    </div>`;
+
+  const financialValidationHtml = fv || (report?.calculationModels || []).length
+    ? `<div style="margin-top:20px;">
+        <h3 style="font-family:Georgia,serif;font-size:12pt;color:#0b253a;">Financial Validation &amp; Deterministic Calculation Models</h3>
+        ${fv ? `<p style="font-size:9pt;color:#374151;">Status: <strong>${escapeHtml(fv.status)}</strong> (${fv.passedCount}/${fv.totalChecks} passed, ${fv.warningCount} warnings, ${fv.failedCount} failed)${fv.blockedCalculations?.length ? `<br/><strong>Comparability Guards:</strong> ${escapeHtml(fv.blockedCalculations.join(' · '))}` : ''}</p>` : ''}
+        ${(fv?.checks || []).length ? `<table style="width:100%;border-collapse:collapse;font-size:8.5pt;margin-bottom:10px;">
+          <thead><tr style="background:#f3f4f6;"><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Check</th><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Status</th><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Detail</th></tr></thead>
+          <tbody>${fv.checks.map((chk) => `<tr><td style="padding:5px;border:1px solid #e5e7eb;font-weight:bold;">${escapeHtml(chk.name)}</td><td style="padding:5px;border:1px solid #e5e7eb;text-transform:uppercase;">${escapeHtml(chk.status)}</td><td style="padding:5px;border:1px solid #e5e7eb;">${escapeHtml(chk.detail)}</td></tr>`).join('')}</tbody>
+        </table>` : ''}
+        ${(report?.calculationModels || []).length ? `<table style="width:100%;border-collapse:collapse;font-size:8.5pt;">
+          <thead><tr style="background:#f3f4f6;"><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Model</th><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Formula</th><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Result</th><th style="padding:5px;text-align:left;border:1px solid #e5e7eb;">Period / Sources</th></tr></thead>
+          <tbody>${report.calculationModels.map((m) => `<tr><td style="padding:5px;border:1px solid #e5e7eb;font-weight:bold;">${escapeHtml(m.label || m.metric)}</td><td style="padding:5px;border:1px solid #e5e7eb;font-family:Consolas,monospace;">${escapeHtml(m.formula)}</td><td style="padding:5px;border:1px solid #e5e7eb;font-weight:bold;">${escapeHtml(m.result)}</td><td style="padding:5px;border:1px solid #e5e7eb;">${escapeHtml(m.period || 'N/A')} ${(m.sourceIds || []).map((id) => `[${id}]`).join(' ')}</td></tr>`).join('')}</tbody>
+        </table>` : ''}
+      </div>`
+    : '';
+
+  const contradictionsHtml = (report?.contradictions || []).length
+    ? `<div style="margin-top:20px;">
+        <h3 style="font-family:Georgia,serif;font-size:12pt;color:#9a3412;">Source Contradictions Detected (${report.contradictions.length})</h3>
+        <table style="width:100%;border-collapse:collapse;font-size:8.5pt;">
+          <thead><tr style="background:#fff7ed;"><th style="padding:5px;text-align:left;border:1px solid #fed7aa;">Topic</th><th style="padding:5px;text-align:left;border:1px solid #fed7aa;">Source A</th><th style="padding:5px;text-align:left;border:1px solid #fed7aa;">Source B</th><th style="padding:5px;text-align:left;border:1px solid #fed7aa;">Resolution Note</th></tr></thead>
+          <tbody>${report.contradictions.map((cf) => `<tr><td style="padding:5px;border:1px solid #fed7aa;font-weight:bold;">${escapeHtml(cf.topic)} (${escapeHtml(cf.severity)})</td><td style="padding:5px;border:1px solid #fed7aa;">[${cf.sourceA?.sourceId}] ${escapeHtml(cf.sourceA?.claimOrValue)}</td><td style="padding:5px;border:1px solid #fed7aa;">[${cf.sourceB?.sourceId}] ${escapeHtml(cf.sourceB?.claimOrValue)}</td><td style="padding:5px;border:1px solid #fed7aa;">${escapeHtml(cf.resolutionNote)}</td></tr>`).join('')}</tbody>
+        </table>
+      </div>`
+    : '';
 
   const claimsHtml = (report?.claims || []).length
     ? `<div style="margin-top:24px;border-top:2px solid #0b253a;padding-top:12px;">
@@ -323,21 +374,21 @@ export async function exportReportAsWord({ report, company, type, geography, rep
         <table style="width:100%;border-collapse:collapse;font-size:8.5pt;">
           <thead>
             <tr style="background:#f3f4f6;">
-              <th style="padding:6px;text-align:left;">Claim</th>
-              <th style="padding:6px;text-align:left;">Confidence</th>
-              <th style="padding:6px;text-align:left;">Source</th>
-              <th style="padding:6px;text-align:left;">Exact Evidence &amp; Explanation</th>
+              <th style="padding:6px;text-align:left;border:1px solid #e5e7eb;">Claim</th>
+              <th style="padding:6px;text-align:left;border:1px solid #e5e7eb;">Confidence / Status</th>
+              <th style="padding:6px;text-align:left;border:1px solid #e5e7eb;">Source &amp; Dates</th>
+              <th style="padding:6px;text-align:left;border:1px solid #e5e7eb;">Exact Evidence &amp; Explanation</th>
             </tr>
           </thead>
           <tbody>
             ${report.claims
               .map(
                 (c) =>
-                  `<tr style="border-bottom:1px solid #e5e7eb;">
-                    <td style="padding:6px;vertical-align:top;">${escapeHtml(c.claimText)}</td>
-                    <td style="padding:6px;vertical-align:top;font-weight:bold;">${escapeHtml(String(c.confidence || '').replace(/_/g, ' ').toUpperCase())}</td>
-                    <td style="padding:6px;vertical-align:top;">${c.sourceId ? `[${c.sourceId}]` : 'None'}${c.dataDate ? ` (${escapeHtml(c.dataDate)})` : ''}</td>
-                    <td style="padding:6px;vertical-align:top;"><em>${escapeHtml(c.exactEvidence)}</em><br/>${escapeHtml(c.explanation)}</td>
+                  `<tr>
+                    <td style="padding:6px;vertical-align:top;border:1px solid #e5e7eb;">${escapeHtml(c.claimText)}</td>
+                    <td style="padding:6px;vertical-align:top;border:1px solid #e5e7eb;font-weight:bold;">${escapeHtml(String(c.confidence || '').replace(/_/g, ' ').toUpperCase())}<br/><span style="font-weight:normal;color:#6b7280;">${escapeHtml(c.verificationStatus || '')}</span></td>
+                    <td style="padding:6px;vertical-align:top;border:1px solid #e5e7eb;">${c.sourceId ? `[${c.sourceId}]` : 'None'}${c.dataDate ? `<br/>Data: ${escapeHtml(c.dataDate)}` : ''}</td>
+                    <td style="padding:6px;vertical-align:top;border:1px solid #e5e7eb;"><em>${escapeHtml(c.exactEvidence)}</em><br/>${escapeHtml(c.explanation)}</td>
                   </tr>`
               )
               .join('')}
@@ -361,8 +412,8 @@ export async function exportReportAsWord({ report, company, type, geography, rep
               .join('')}
           </tbody>
         </table>
-      </div>${claimsHtml}`
-    : claimsHtml;
+      </div>${verificationSummaryHtml}${financialValidationHtml}${contradictionsHtml}${claimsHtml}`
+    : `${verificationSummaryHtml}${financialValidationHtml}${contradictionsHtml}${claimsHtml}`;
 
   const exportTitle = buildExportFileName(company, type);
 

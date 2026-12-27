@@ -1,5 +1,6 @@
-import { supabase } from '../config/db.js';
+import { supabase, isSupabaseConfigured, classifyPersistenceError, checkSupabaseHealth } from '../config/db.js';
 import { orchestrateAgents, answerFollowUpQuestion } from '../services/agentEngine.js';
+import { getLLMHealthSnapshot } from '../services/llmRouter.js';
 
 function classifyError(error) {
   if (error?.code === 'INSUFFICIENT_SOURCES') {
@@ -193,55 +194,124 @@ export const askFollowUp = async (req, res) => {
   }
 };
 
+async function withTransientRetry(fn, { retries = 2, baseDelayMs = 400 } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const info = classifyPersistenceError(err);
+      if (!info.retryable || attempt >= retries) throw err;
+      await new Promise((r) => setTimeout(r, baseDelayMs * Math.pow(2, attempt)));
+    }
+  }
+  throw lastError;
+}
+
+export const getHealth = async (_req, res) => {
+  const dbHealth = await checkSupabaseHealth();
+  res.status(dbHealth.ok ? 200 : 503).json({
+    ok: dbHealth.ok,
+    supabase: dbHealth,
+    llmRouter: getLLMHealthSnapshot(),
+    timestamp: new Date().toISOString(),
+  });
+};
+
 export const saveReport = async (req, res) => {
   try {
+    if (!isSupabaseConfigured) {
+      return res.status(503).json({
+        persistence_status: 'FAILED',
+        code: 'SUPABASE_NOT_CONFIGURED',
+        retryable: false,
+        error: 'Supabase is not configured in backend/.env. Report remains saved locally in your browser.',
+      });
+    }
+
     const { user_id, company, report, report_type, geography, depth } = req.body;
 
-    // Store geography & depth inside content JSONB to remain compatible with existing Supabase schema
+    // Store geography, depth & persisted status inside content JSONB for schema compatibility
     const enrichedContent =
       report && typeof report === 'object'
         ? {
             ...report,
+            persistence_status: 'SAVED',
             meta: {
               ...(report.meta || {}),
               company: report.meta?.company || company,
               type: report.meta?.type || report_type,
               geography: report.meta?.geography || geography || 'Global Markets',
               depth: report.meta?.depth || depth || 'detailed',
+              persistence_status: 'SAVED',
             },
           }
         : report;
 
-    const { data, error } = await supabase
-      .from('reports')
-      .insert([{ user_id, company, content: enrichedContent, report_type }]);
+    const { data, error } = await withTransientRetry(async () => {
+      const result = await supabase
+        .from('reports')
+        .insert([{ user_id, company, content: enrichedContent, report_type }])
+        .select();
+      if (result.error) throw result.error;
+      return result;
+    });
 
     if (error) throw error;
 
-    res.status(201).json({ message: 'Report saved successfully', data });
+    res.status(201).json({
+      message: 'Report saved successfully',
+      persistence_status: 'SAVED',
+      data,
+    });
   } catch (error) {
     console.error('Error saving report:', error);
-    res.status(500).json({ error: 'Failed to save report', details: error.message });
+    const info = classifyPersistenceError(error);
+    res.status(info.retryable ? 503 : 500).json({
+      persistence_status: 'FAILED',
+      code: info.code,
+      retryable: info.retryable,
+      error: info.userMessage,
+      details: error.message,
+    });
   }
 };
 
 export const getReports = async (req, res) => {
   try {
-    const { user_id } = req.query;
-
-    let query = supabase.from('reports').select('*').order('created_at', { ascending: false });
-
-    if (user_id) {
-      query = query.eq('user_id', user_id);
+    if (!isSupabaseConfigured) {
+      return res.status(503).json({
+        persistence_status: 'FAILED',
+        code: 'SUPABASE_NOT_CONFIGURED',
+        retryable: false,
+        error: 'Supabase is not configured.',
+        data: [],
+      });
     }
 
-    const { data, error } = await query;
+    const { user_id } = req.query;
 
-    if (error) throw error;
+    const { data } = await withTransientRetry(async () => {
+      let query = supabase.from('reports').select('*').order('created_at', { ascending: false });
+      if (user_id) {
+        query = query.eq('user_id', user_id);
+      }
+      const result = await query;
+      if (result.error) throw result.error;
+      return result;
+    });
 
-    res.status(200).json(data);
+    res.status(200).json(data || []);
   } catch (error) {
     console.error('Error fetching reports:', error);
-    res.status(500).json({ error: 'Failed to fetch reports', details: error.message });
+    const info = classifyPersistenceError(error);
+    res.status(info.retryable ? 503 : 500).json({
+      persistence_status: 'FAILED',
+      code: info.code,
+      retryable: info.retryable,
+      error: info.userMessage,
+      details: error.message,
+    });
   }
 };

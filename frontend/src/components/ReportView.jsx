@@ -1497,15 +1497,23 @@ const renderGtmExpansion = (section, onSelectCitation) => (
         </div>
         <div className="space-y-3">
           {section.localAcquisitionChannels.map((ch, i) => (
-            <div key={i} className="flex items-start justify-between gap-4 p-3 rounded-lg bg-[#fcfbf9] border border-gray-100">
-              <div>
-                <div className="text-xs font-semibold text-[#0b253a]">{ch.channel}</div>
-                <p className="text-xs text-gray-600 mt-0.5"><CitationText text={ch.tactic} onSelectCitation={onSelectCitation} /></p>
+            <div key={i} className="p-4 rounded-lg bg-[#fcfbf9] border border-gray-100 space-y-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="text-xs font-semibold text-[#0b253a] min-w-0 flex-1 break-words">{ch.channel}</div>
+                {ch.expectedImpact && ch.expectedImpact.length <= 28 && (
+                  <span className="text-[9px] font-bold px-2 py-0.5 rounded bg-[#c8a84b]/15 text-[#8c7233] uppercase whitespace-nowrap flex-shrink-0">
+                    {ch.expectedImpact}
+                  </span>
+                )}
               </div>
-              {ch.expectedImpact && (
-                <span className="text-[9px] font-bold px-2 py-0.5 rounded bg-[#c8a84b]/15 text-[#8c7233] uppercase flex-shrink-0">
+              <p className="text-xs text-gray-600 leading-relaxed break-words">
+                <CitationText text={ch.tactic} onSelectCitation={onSelectCitation} />
+              </p>
+              {ch.expectedImpact && ch.expectedImpact.length > 28 && (
+                <div className="text-[11px] px-3 py-1.5 rounded-md bg-[#c8a84b]/10 border border-[#c8a84b]/25 text-[#8c7233] leading-snug break-words">
+                  <strong className="uppercase text-[9px] tracking-wider mr-1.5">Expected Impact:</strong>
                   {ch.expectedImpact}
-                </span>
+                </div>
               )}
             </div>
           ))}
@@ -1612,13 +1620,36 @@ function iconForSection(section) {
   }
 }
 
-function buildMarkdownExport(report, company, type, geography, reportId) {
+function buildMarkdownExport(report, company, type, geography, reportId, persistenceStatus) {
+  const cred = report?.credibility && typeof report.credibility === 'object' ? report.credibility : null;
+  const gate = report?.publicationGate || null;
   const lines = [
     `# ConsultIt.`,
     `## ${company} — ${type} (${geography})`,
     `Report ID: ${reportId} | Data Mode: ${report?.meta?.dataMode || 'Grounded Research'}`,
     '',
   ];
+
+  // Research Verification & Status Summary
+  if (report?.research_status || report?.audit_status || persistenceStatus || gate) {
+    lines.push('## Research Verification & Status Summary');
+    lines.push(`- **Research Status:** ${report?.research_status || 'N/A'}`);
+    lines.push(`- **Audit Status:** ${report?.audit_status || cred?.auditStatus || 'NOT_RUN'}`);
+    lines.push(`- **Persistence Status:** ${persistenceStatus || report?.persistence_status || 'PENDING'}`);
+    if (gate) {
+      lines.push(`- **Publication Gate:** ${gate.decision}`);
+      if (gate.blockingIssues?.length) lines.push(`- **Blocking Issues:** ${gate.blockingIssues.join('; ')}`);
+      if (gate.warnings?.length) lines.push(`- **Warnings:** ${gate.warnings.join('; ')}`);
+    }
+    if (cred) {
+      lines.push(`- **Audit Score:** ${cred.score}% — ${cred.methodologyNote}`);
+      lines.push(
+        `- **Audit Accounting:** Extracted: ${cred.extractedClaimsCount ?? report?.claims?.length ?? 0} | Verified: ${cred.verifiedCount ?? 0} | Partial: ${cred.partiallySupportedCount ?? 0} | Estimated: ${cred.estimatedCount ?? 0} | Disputed: ${cred.disputedCount ?? 0} | Unsupported: ${cred.unsupportedCount ?? 0} | Unverified (failed batches): ${cred.unverifiedCount ?? 0} | Batches: ${cred.succeededBatches ?? 0}/${cred.totalBatches ?? 0}`
+      );
+    }
+    lines.push('');
+  }
+
   for (const s of report?.sections || []) {
     lines.push(`## ${s.title}`);
     if (s.situation) lines.push(`- **Situation:** ${s.situation}`);
@@ -1642,6 +1673,11 @@ function buildMarkdownExport(report, company, type, geography, reportId) {
         lines.push(`- **${g.area}**: ${g.demandSignal} | ${g.entryPlaybook}`);
       }
     }
+    if (Array.isArray(s.localAcquisitionChannels)) {
+      for (const ch of s.localAcquisitionChannels) {
+        lines.push(`- **${ch.channel}**: ${ch.tactic}${ch.expectedImpact ? ` (Impact: ${ch.expectedImpact})` : ''}`);
+      }
+    }
     if (Array.isArray(s.decisions)) {
       for (const d of s.decisions) {
         lines.push(`### Decision: ${d.decisionTitle}`);
@@ -1658,10 +1694,43 @@ function buildMarkdownExport(report, company, type, geography, reportId) {
     if (s.insight) lines.push(`> **So What:** ${s.insight}`);
     lines.push('');
   }
+
+  if (report?.financialValidation || report?.calculationModels?.length) {
+    lines.push('## Financial Validation & Deterministic Calculation Models');
+    if (report.financialValidation) {
+      const fv = report.financialValidation;
+      lines.push(`- **Validation Status:** ${fv.status} (${fv.passedCount}/${fv.totalChecks} checks passed, ${fv.warningCount} warnings, ${fv.failedCount} failed)`);
+      if (fv.blockedCalculations?.length) lines.push(`- **Comparability Guards:** ${fv.blockedCalculations.join('; ')}`);
+    }
+    for (const m of report?.calculationModels || []) {
+      lines.push(`- **${m.label || m.metric}** (\`${m.id}\`): \`${m.formula}\` = **${m.result}** (${m.period || 'N/A'})`);
+    }
+    lines.push('');
+  }
+
+  if (report?.claims?.length) {
+    lines.push(`## Claim Verification & Evidence Audit (${report.claims.length})`);
+    for (const c of report.claims) {
+      lines.push(`- **[${String(c.confidence || '').toUpperCase()}]** ${c.claimText}`);
+      lines.push(`  - Source: ${c.sourceId ? `[${c.sourceId}]` : 'None'} | Data Date: ${c.dataDate || 'N/A'} | Status: ${c.verificationStatus}`);
+      lines.push(`  - Evidence: "${c.exactEvidence || 'None'}"`);
+      lines.push(`  - Explanation: ${c.explanation || ''}`);
+    }
+    lines.push('');
+  }
+
+  if (report?.contradictions?.length) {
+    lines.push(`## Source Contradictions Detected (${report.contradictions.length})`);
+    for (const cf of report.contradictions) {
+      lines.push(`- **${cf.topic}** (${cf.severity}): [${cf.sourceA?.sourceId}] "${cf.sourceA?.claimOrValue}" vs [${cf.sourceB?.sourceId}] "${cf.sourceB?.claimOrValue}" — ${cf.resolutionNote}`);
+    }
+    lines.push('');
+  }
+
   if (report?.sources?.length) {
     lines.push('## Verified Sources');
     for (const src of report.sources) {
-      lines.push(`[${src.id}] ${src.title} (${src.tier}) — ${src.url || src.publisher}`);
+      lines.push(`[${src.id}] ${src.title} (${src.tier}) | Pub: ${src.publicationDate || src.date || 'N/A'} | Data: ${src.dataDate || 'N/A'} — ${src.url || src.publisher}`);
     }
   }
   return lines.join('\n');
@@ -1675,9 +1744,13 @@ export default function ReportView({
   type,
   geography,
   depth,
+  persistenceStatus,
+  persistenceError,
+  onRetrySave,
   onHome,
   onNewReport,
   onViewHistory,
+  onPlanInterviews,
 }) {
   const sections = report?.sections || [];
   const sources = report?.sources || [];
@@ -1759,7 +1832,7 @@ export default function ReportView({
   };
 
   const handleDownloadMarkdown = () => {
-    const md = buildMarkdownExport(report, company, type, geography, stableReportId);
+    const md = buildMarkdownExport(report, company, type, geography, stableReportId, persistenceStatus);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1780,6 +1853,7 @@ export default function ReportView({
         type,
         geography,
         reportId: stableReportId,
+        persistenceStatus,
         printRootEl: printRootRef.current,
       });
     } finally {
@@ -1863,6 +1937,17 @@ export default function ReportView({
           </nav>
         </div>
         <div className="nav-actions items-center relative">
+          {onPlanInterviews && (
+            <button
+              type="button"
+              onClick={onPlanInterviews}
+              className="flex items-center gap-1.5 text-xs font-semibold text-[#8c7233] hover:text-[#0b253a] px-2.5 py-1.5 rounded border border-[#c8a84b]/40 bg-[#fdfaf3]"
+              title="Open Research Planner & Interview Designer"
+            >
+              <span className="material-symbols-outlined text-base">psychology</span>
+              <span className="hidden sm:inline">Plan Interviews</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setChatOpen((v) => !v)}
@@ -1996,6 +2081,93 @@ export default function ReportView({
               )}
             </div>
 
+            {/* 3-Status & Publication Gate Strip */}
+            {(report?.research_status || report?.audit_status || persistenceStatus || report?.publicationGate) && (
+              <div className="mb-5 p-3 rounded-xl border border-gray-200 bg-[#fcfbf9] space-y-2 no-print">
+                <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold uppercase tracking-wider">
+                  {report?.research_status && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full border ${
+                        report.research_status === 'SUCCESS'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : report.research_status === 'PARTIAL'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-red-50 text-red-700 border-red-200'
+                      }`}
+                    >
+                      Research: {report.research_status}
+                    </span>
+                  )}
+                  {report?.audit_status && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full border ${
+                        report.audit_status === 'PASSED'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : report.audit_status === 'PARTIAL'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-red-50 text-red-700 border-red-200'
+                      }`}
+                    >
+                      Audit: {report.audit_status}
+                    </span>
+                  )}
+                  {persistenceStatus && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full border ${
+                        persistenceStatus === 'SAVED'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : persistenceStatus === 'PENDING'
+                          ? 'bg-slate-100 text-slate-600 border-slate-200'
+                          : 'bg-red-50 text-red-700 border-red-200'
+                      }`}
+                    >
+                      Save: {persistenceStatus}
+                    </span>
+                  )}
+                  {report?.publicationGate?.decision && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full border ${
+                        report.publicationGate.decision === 'PUBLISH'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : report.publicationGate.decision === 'PUBLISH_WITH_WARNINGS'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-red-100 text-red-800 border-red-300'
+                      }`}
+                    >
+                      Gate: {report.publicationGate.decision.replace(/_/g, ' ')}
+                    </span>
+                  )}
+                  {persistenceStatus === 'FAILED' && onRetrySave && (
+                    <button
+                      type="button"
+                      onClick={onRetrySave}
+                      className="ml-auto px-2.5 py-0.5 rounded-full bg-[#0b253a] text-white text-[10px] font-bold hover:bg-[#c8a84b] transition-colors"
+                    >
+                      Retry Save
+                    </button>
+                  )}
+                </div>
+
+                {persistenceStatus === 'FAILED' && persistenceError && (
+                  <div className="text-[11px] text-red-700">
+                    <strong>Not saved remotely:</strong> {persistenceError} (preserved in local browser history).
+                  </div>
+                )}
+
+                {report?.publicationGate?.blockingIssues?.length > 0 && (
+                  <div className="text-[11px] text-red-800 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                    <strong>Publication Gate Blocked:</strong> {report.publicationGate.blockingIssues.join(' · ')}
+                  </div>
+                )}
+
+                {report?.publicationGate?.warnings?.length > 0 && (
+                  <div className="text-[11px] text-amber-800">
+                    <strong>Warnings:</strong> {report.publicationGate.warnings.join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="mb-8 border-l-4 border-[#c8a84b] bg-[#fdfaf3] px-4 py-3 rounded-r-lg">
               <div className="text-[10px] font-black uppercase tracking-widest text-[#8c7233] mb-1">
                 Exhibit {String(activeIdx + 1).padStart(2, '0')} · {String(activeSection.type || 'analysis').replace(/_/g, ' ')}
@@ -2073,7 +2245,7 @@ export default function ReportView({
             {report?.sources?.length > 0 && (
               <div className="print-section-break">
                 <div className="print-heading-box border-l-4 border-[#c8a84b] bg-[#fdfaf3] px-4 py-2.5 mb-3 rounded-r-md">
-                  <div className="text-[9px] font-black uppercase tracking-widest text-[#8c7233]">APPENDIX</div>
+                  <div className="text-[9px] font-black uppercase tracking-widest text-[#8c7233]">APPENDIX A</div>
                   <h2 className="text-xl font-serif font-semibold text-[#0b253a] mt-0.5">
                     Verified Sources &amp; Citation Registry ({report.sources.length})
                   </h2>
@@ -2081,10 +2253,134 @@ export default function ReportView({
                 <div className="space-y-2 text-xs text-gray-700">
                   {report.sources.map((s, i) => (
                     <div key={s.id || i}>
-                      <strong>[{s.id || i + 1}]</strong> {s.title} ({s.tier || 'Source'}) — {s.url || s.publisher}
+                      <strong>[{s.id || i + 1}]</strong> {s.title} ({s.tier || 'Source'})
+                      {(s.publicationDate || s.date) ? ` · Pub: ${s.publicationDate || s.date}` : ''}
+                      {s.dataDate ? ` · Data: ${s.dataDate}` : ''} — {s.url || s.publisher}
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {(report?.research_status || report?.audit_status || report?.publicationGate || report?.financialValidation || report?.claims?.length > 0 || report?.contradictions?.length > 0) && (
+              <div className="print-section-break space-y-4">
+                <div className="print-heading-box border-l-4 border-[#c8a84b] bg-[#fdfaf3] px-4 py-2.5 rounded-r-md">
+                  <div className="text-[9px] font-black uppercase tracking-widest text-[#8c7233]">APPENDIX B</div>
+                  <h2 className="text-xl font-serif font-semibold text-[#0b253a] mt-0.5">
+                    Research Verification, Audit Accounting &amp; Publication Gate
+                  </h2>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 text-[10px]">
+                  <div className="p-2 rounded border border-gray-200 bg-gray-50">
+                    <div className="uppercase font-bold text-gray-400">Research Status</div>
+                    <div className="font-bold text-[#0b253a] mt-0.5">{report?.research_status || 'N/A'}</div>
+                  </div>
+                  <div className="p-2 rounded border border-gray-200 bg-gray-50">
+                    <div className="uppercase font-bold text-gray-400">Audit Status</div>
+                    <div className="font-bold text-[#0b253a] mt-0.5">{report?.audit_status || report?.credibility?.auditStatus || 'NOT_RUN'}</div>
+                  </div>
+                  <div className="p-2 rounded border border-gray-200 bg-gray-50">
+                    <div className="uppercase font-bold text-gray-400">Save Status</div>
+                    <div className="font-bold text-[#0b253a] mt-0.5">{persistenceStatus || report?.persistence_status || 'PENDING'}</div>
+                  </div>
+                  <div className="p-2 rounded border border-gray-200 bg-gray-50">
+                    <div className="uppercase font-bold text-gray-400">Publication Gate</div>
+                    <div className="font-bold text-[#0b253a] mt-0.5">{report?.publicationGate?.decision || 'N/A'}</div>
+                  </div>
+                </div>
+
+                {report?.credibility && typeof report.credibility === 'object' && (
+                  <div className="p-3 rounded border border-gray-200 text-xs text-gray-700 space-y-1">
+                    <div><strong>Evidence &amp; Citation Score:</strong> {report.credibility.score}% — {report.credibility.methodologyNote}</div>
+                    <div className="text-[11px] text-gray-600">
+                      Extracted: <strong>{report.credibility.extractedClaimsCount ?? report?.claims?.length ?? 0}</strong> ·
+                      Verified: <strong>{report.credibility.verifiedCount ?? 0}</strong> ·
+                      Partial: <strong>{report.credibility.partiallySupportedCount ?? 0}</strong> ·
+                      Estimated: <strong>{report.credibility.estimatedCount ?? 0}</strong> ·
+                      Disputed: <strong>{report.credibility.disputedCount ?? 0}</strong> ·
+                      Unsupported: <strong>{report.credibility.unsupportedCount ?? 0}</strong> ·
+                      Unverified (failed batch): <strong>{report.credibility.unverifiedCount ?? 0}</strong> ·
+                      Batches: <strong>{report.credibility.succeededBatches ?? 0}/{report.credibility.totalBatches ?? 0}</strong>
+                    </div>
+                  </div>
+                )}
+
+                {report?.financialValidation && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-[#0b253a]">
+                      Financial Validation ({report.financialValidation.passedCount}/{report.financialValidation.totalChecks} Checks Passed)
+                    </div>
+                    <table className="w-full border-collapse text-[10px]">
+                      <thead>
+                        <tr className="bg-gray-100 text-left">
+                          <th className="p-1.5 border border-gray-200">Check</th>
+                          <th className="p-1.5 border border-gray-200">Status</th>
+                          <th className="p-1.5 border border-gray-200">Detail</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(report.financialValidation.checks || []).map((chk) => (
+                          <tr key={chk.id}>
+                            <td className="p-1.5 border border-gray-200 font-semibold">{chk.name}</td>
+                            <td className="p-1.5 border border-gray-200 uppercase font-bold">{chk.status}</td>
+                            <td className="p-1.5 border border-gray-200">{chk.detail}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {report?.claims?.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-[#0b253a]">
+                      Claim Verification &amp; Evidence Audit ({report.claims.length})
+                    </div>
+                    <table className="w-full border-collapse text-[9.5px]">
+                      <thead>
+                        <tr className="bg-gray-100 text-left">
+                          <th className="p-1.5 border border-gray-200">Claim</th>
+                          <th className="p-1.5 border border-gray-200">Confidence / Status</th>
+                          <th className="p-1.5 border border-gray-200">Source &amp; Date</th>
+                          <th className="p-1.5 border border-gray-200">Exact Evidence &amp; Explanation</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {report.claims.map((c) => (
+                          <tr key={c.id}>
+                            <td className="p-1.5 border border-gray-200 align-top">{c.claimText}</td>
+                            <td className="p-1.5 border border-gray-200 align-top font-bold uppercase">
+                              {String(c.confidence || '').replace(/_/g, ' ')}
+                              <div className="font-normal text-gray-500 normal-case">{c.verificationStatus}</div>
+                            </td>
+                            <td className="p-1.5 border border-gray-200 align-top">
+                              {c.sourceId ? `[${c.sourceId}]` : 'None'}
+                              {c.dataDate ? <div className="text-gray-500">{c.dataDate}</div> : null}
+                            </td>
+                            <td className="p-1.5 border border-gray-200 align-top">
+                              <div className="italic">“{c.exactEvidence}”</div>
+                              <div className="text-gray-600 mt-0.5">{c.explanation}</div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {report?.contradictions?.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-orange-800">
+                      Source Contradictions Detected ({report.contradictions.length})
+                    </div>
+                    {report.contradictions.map((cf) => (
+                      <div key={cf.id} className="p-2 rounded border border-orange-200 bg-orange-50/40 text-[10px]">
+                        <strong>{cf.topic}</strong> ({cf.severity}): [{cf.sourceA?.sourceId}] {cf.sourceA?.claimOrValue} vs. [{cf.sourceB?.sourceId}] {cf.sourceB?.claimOrValue} — {cf.resolutionNote}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>

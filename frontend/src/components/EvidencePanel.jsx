@@ -114,27 +114,42 @@ export function CredibilityMeter({
       <p className="conf-desc mb-3">{note}</p>
 
       {counts ? (
-        <div className="grid grid-cols-5 gap-1 pt-3 border-t border-gray-100 text-center">
-          <div title="Verified claims">
-            <div className="text-xs font-bold text-emerald-700">{counts.verified}</div>
-            <div className="text-[8px] uppercase text-gray-400 font-bold">Verified</div>
+        <div className="space-y-2.5 pt-3 border-t border-gray-100">
+          <div className="grid grid-cols-5 gap-1 text-center">
+            <div title="Verified claims">
+              <div className="text-xs font-bold text-emerald-700">{counts.verified}</div>
+              <div className="text-[8px] uppercase text-gray-400 font-bold">Verified</div>
+            </div>
+            <div title="Partially supported claims">
+              <div className="text-xs font-bold text-amber-700">{counts.partial}</div>
+              <div className="text-[8px] uppercase text-gray-400 font-bold">Partial</div>
+            </div>
+            <div title="Estimates & assumptions">
+              <div className="text-xs font-bold text-slate-600">{counts.estimated}</div>
+              <div className="text-[8px] uppercase text-gray-400 font-bold">Est.</div>
+            </div>
+            <div title="Disputed / contradicted claims">
+              <div className="text-xs font-bold text-orange-600">{counts.disputed}</div>
+              <div className="text-[8px] uppercase text-gray-400 font-bold">Disputed</div>
+            </div>
+            <div title="Unsupported claims">
+              <div className="text-xs font-bold text-red-600">{counts.unsupported}</div>
+              <div className="text-[8px] uppercase text-gray-400 font-bold">Unsupp.</div>
+            </div>
           </div>
-          <div title="Partially supported claims">
-            <div className="text-xs font-bold text-amber-700">{counts.partial}</div>
-            <div className="text-[8px] uppercase text-gray-400 font-bold">Partial</div>
-          </div>
-          <div title="Estimates & assumptions">
-            <div className="text-xs font-bold text-slate-600">{counts.estimated}</div>
-            <div className="text-[8px] uppercase text-gray-400 font-bold">Est.</div>
-          </div>
-          <div title="Disputed / contradicted claims">
-            <div className="text-xs font-bold text-orange-600">{counts.disputed}</div>
-            <div className="text-[8px] uppercase text-gray-400 font-bold">Disputed</div>
-          </div>
-          <div title="Unsupported claims">
-            <div className="text-xs font-bold text-red-600">{counts.unsupported}</div>
-            <div className="text-[8px] uppercase text-gray-400 font-bold">Unsupp.</div>
-          </div>
+
+          {isObj && (credibility.totalBatches > 0 || credibility.unverifiedCount > 0 || credibility.auditStatus) && (
+            <div className="px-2.5 py-1.5 rounded-lg bg-gray-50 border border-gray-100 text-[9.5px] text-gray-600 flex flex-wrap justify-between gap-x-2 gap-y-0.5">
+              <span>Extracted: <strong>{credibility.extractedClaimsCount ?? claims.length}</strong></span>
+              <span>Unverified: <strong className={credibility.unverifiedCount > 0 ? 'text-red-600' : ''}>{credibility.unverifiedCount ?? 0}</strong></span>
+              <span>
+                Batches: <strong className={credibility.failedBatches > 0 ? 'text-red-600' : 'text-emerald-700'}>
+                  {credibility.succeededBatches ?? 0}/{credibility.totalBatches ?? 0}
+                </strong>
+                {credibility.failedBatches > 0 ? ` (${credibility.failedBatches} failed)` : ''}
+              </span>
+            </div>
+          )}
         </div>
       ) : (
         isObj && (
@@ -271,7 +286,7 @@ function EvidenceInspectorCard({
           </div>
         )}
 
-        <div className="rounded-xl border border-gray-200 bg-white p-4 space-y-4 shadow-xs">
+        <div className="rounded-xl border border-gray-200 bg-white p-4 space-y-4 shadow-xs min-w-0 overflow-hidden">
           {/* 1. Original Claim */}
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -299,7 +314,7 @@ function EvidenceInspectorCard({
             </div>
             {primarySource ? (
               <div className="p-2.5 rounded-lg bg-[#fdfaf3] border border-[#c8a84b]/30 space-y-1">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[10px] font-black text-[#8c7233]">
                     Source [{primarySource.id}]
                   </span>
@@ -393,7 +408,7 @@ function EvidenceInspectorCard({
 
           {/* 6. Confidence and Explanation */}
           <div className="pt-3 border-t border-gray-100">
-            <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
               <span className="text-[9px] font-black uppercase tracking-widest text-gray-400">
                 6. Confidence &amp; Explanation
               </span>

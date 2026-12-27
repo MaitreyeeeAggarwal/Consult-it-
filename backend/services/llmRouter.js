@@ -1,6 +1,243 @@
 import OpenAI from 'openai';
 
-let openRouterExhaustedUntil = 0;
+// =========================================================================
+// ERROR CLASSIFICATION
+// =========================================================================
+
+export const LLM_ERROR_KINDS = {
+  QUOTA_EXHAUSTED: 'QUOTA_EXHAUSTED',
+  RATE_LIMIT: 'RATE_LIMIT',
+  TIMEOUT: 'TIMEOUT',
+  MALFORMED_JSON: 'MALFORMED_JSON',
+  NETWORK_ERROR: 'NETWORK_ERROR',
+  HTTP_ERROR: 'HTTP_ERROR',
+  NOT_CONFIGURED: 'NOT_CONFIGURED',
+  EMPTY_RESPONSE: 'EMPTY_RESPONSE',
+  UNKNOWN: 'UNKNOWN',
+};
+
+export class LLMError extends Error {
+  constructor(message, { kind = LLM_ERROR_KINDS.UNKNOWN, provider = 'unknown', model = '', status = null, retryable = false, cause = null } = {}) {
+    super(message);
+    this.name = 'LLMError';
+    this.kind = kind;
+    this.provider = provider;
+    this.model = model;
+    this.status = status;
+    this.retryable = retryable;
+    if (cause) this.cause = cause;
+  }
+}
+
+export function classifyLLMError(err, { provider = 'unknown', model = '' } = {}) {
+  if (err instanceof LLMError) return err;
+
+  const status = Number(err?.status || err?.statusCode || err?.response?.status || 0) || null;
+  const rawMsg = String(err?.message || err || 'Unknown LLM error');
+  const msg = rawMsg.toLowerCase();
+
+  if (
+    msg.includes('free-models-per-day') ||
+    msg.includes('insufficient credits') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('daily limit') ||
+    msg.includes('billing') ||
+    status === 402
+  ) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.QUOTA_EXHAUSTED,
+      provider,
+      model,
+      status,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  if (
+    status === 429 ||
+    msg.includes('rate limit') ||
+    msg.includes('rate-limited') ||
+    msg.includes('too many requests') ||
+    msg.includes('resource exhausted') ||
+    msg.includes('overloaded')
+  ) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.RATE_LIMIT,
+      provider,
+      model,
+      status: status || 429,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
+  ) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.TIMEOUT,
+      provider,
+      model,
+      status,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (
+    msg.includes('no json object') ||
+    msg.includes('malformed json') ||
+    msg.includes('unexpected token') ||
+    err instanceof SyntaxError
+  ) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.MALFORMED_JSON,
+      provider,
+      model,
+      status,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (msg.includes('empty response')) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.EMPTY_RESPONSE,
+      provider,
+      model,
+      status,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (
+    msg.includes('enotfound') ||
+    msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('fetch failed') ||
+    msg.includes('socket hang up') ||
+    msg.includes('network')
+  ) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.NETWORK_ERROR,
+      provider,
+      model,
+      status,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (status && status >= 500) {
+    return new LLMError(rawMsg, {
+      kind: LLM_ERROR_KINDS.HTTP_ERROR,
+      provider,
+      model,
+      status,
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  return new LLMError(rawMsg, {
+    kind: status ? LLM_ERROR_KINDS.HTTP_ERROR : LLM_ERROR_KINDS.UNKNOWN,
+    provider,
+    model,
+    status,
+    retryable: false,
+    cause: err,
+  });
+}
+
+// =========================================================================
+// CONCURRENCY LIMITER & COOLDOWNS
+// =========================================================================
+
+class Semaphore {
+  constructor(maxConcurrent) {
+    this.maxConcurrent = Math.max(1, maxConcurrent);
+    this.active = 0;
+    this.queue = [];
+  }
+
+  async acquire() {
+    if (this.active < this.maxConcurrent) {
+      this.active += 1;
+      return;
+    }
+    await new Promise((resolve) => this.queue.push(resolve));
+    this.active += 1;
+  }
+
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.queue.shift();
+    if (next) next();
+  }
+
+  async run(fn) {
+    await this.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
+}
+
+const DEFAULT_MAX_CONCURRENCY = Number(process.env.LLM_MAX_CONCURRENCY) || 3;
+const llmSemaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
+
+const providerCooldowns = new Map(); // provider -> timestamp ms
+const modelCooldowns = new Map(); // `${provider}:${model}` -> timestamp ms
+
+function isInCooldown(map, key) {
+  const until = map.get(key) || 0;
+  return Date.now() < until;
+}
+
+function setCooldown(map, key, durationMs) {
+  map.set(key, Date.now() + durationMs);
+}
+
+export function getLLMHealthSnapshot() {
+  const now = Date.now();
+  const activeProviderCooldowns = {};
+  for (const [k, until] of providerCooldowns.entries()) {
+    if (until > now) activeProviderCooldowns[k] = Math.ceil((until - now) / 1000);
+  }
+  const activeModelCooldowns = {};
+  for (const [k, until] of modelCooldowns.entries()) {
+    if (until > now) activeModelCooldowns[k] = Math.ceil((until - now) / 1000);
+  }
+  return {
+    maxConcurrency: llmSemaphore.maxConcurrent,
+    activeRequests: llmSemaphore.active,
+    queuedRequests: llmSemaphore.queue.length,
+    providerCooldownSeconds: activeProviderCooldowns,
+    modelCooldownSeconds: activeModelCooldowns,
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function computeBackoffMs(attempt, baseMs = 600, maxMs = 4000) {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * 250);
+  return exp + jitter;
+}
+
+// =========================================================================
+// JSON SANITIZATION & EXTRACTION
+// =========================================================================
 
 /**
  * Escapes raw control newlines/tabs only inside JSON string literals,
@@ -117,7 +354,10 @@ export function extractJSON(text) {
   }
 
   if (start === -1 || end === -1 || end <= start) {
-    throw new Error('No JSON object or array found in model output.');
+    throw new LLMError('No JSON object or array found in model output.', {
+      kind: LLM_ERROR_KINDS.MALFORMED_JSON,
+      retryable: true,
+    });
   }
 
   const jsonStr = sanitizeJsonStringLiterals(cleaned.slice(start, end + 1));
@@ -141,10 +381,17 @@ export function extractJSON(text) {
         const salvaged = salvageArrayItems(repaired);
         if (salvaged.length > 0) return salvaged;
       }
-      throw new Error('Malformed JSON could not be repaired');
+      throw new LLMError('Malformed JSON could not be repaired', {
+        kind: LLM_ERROR_KINDS.MALFORMED_JSON,
+        retryable: true,
+      });
     }
   }
 }
+
+// =========================================================================
+// PROVIDER CALLERS WITH BOUNDED RETRIES & COOLDOWNS
+// =========================================================================
 
 const OPENROUTER_FREE_MODELS = [
   'nvidia/nemotron-3.5-lightning:free',
@@ -168,18 +415,56 @@ const GEMINI_FAST_MODELS = [
   'gemini-flash-latest',
 ];
 
-async function callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens }) {
+const QUOTA_COOLDOWN_MS = 15 * 60_000;
+const RATE_LIMIT_MODEL_COOLDOWN_MS = 45_000;
+const DEFAULT_RETRIES_PER_MODEL = 1; // 1 retry = 2 total attempts per model
+
+async function executeWithRetry(fn, { provider, model, retries = DEFAULT_RETRIES_PER_MODEL }) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      const classified = classifyLLMError(err, { provider, model });
+      lastError = classified;
+
+      if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
+        throw classified;
+      }
+      if (!classified.retryable || attempt >= retries) {
+        throw classified;
+      }
+      const waitMs = computeBackoffMs(attempt);
+      console.warn(
+        `[LLM Router] ${provider}/${model} [${classified.kind}] attempt ${attempt + 1}/${retries + 1} failed; retrying in ${waitMs}ms...`
+      );
+      await sleep(waitMs);
+    }
+  }
+  throw lastError;
+}
+
+async function callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries }) {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey || apiKey.includes('your_')) {
-    throw new Error('OPENROUTER_API_KEY not configured');
+    throw new LLMError('OPENROUTER_API_KEY not configured', {
+      kind: LLM_ERROR_KINDS.NOT_CONFIGURED,
+      provider: 'openrouter',
+    });
   }
-  if (Date.now() < openRouterExhaustedUntil) {
-    throw new Error('OpenRouter daily free quota in cooldown');
+  if (isInCooldown(providerCooldowns, 'openrouter')) {
+    throw new LLMError('OpenRouter provider is in cooldown after quota exhaustion', {
+      kind: LLM_ERROR_KINDS.QUOTA_EXHAUSTED,
+      provider: 'openrouter',
+    });
   }
 
+  const timeoutMs = fast ? 35000 : 75000;
   const openai = new OpenAI({
     apiKey,
     baseURL: 'https://openrouter.ai/api/v1',
+    timeout: timeoutMs,
+    maxRetries: 0, // We manage bounded retries & backoff ourselves
     defaultHeaders: {
       'HTTP-Referer': 'http://localhost:5000',
       'X-Title': 'ConsultIt Research Engine',
@@ -188,60 +473,100 @@ async function callOpenRouter(prompt, systemInstruction, { isJson, temperature, 
 
   let lastError = null;
   for (const model of OPENROUTER_FREE_MODELS) {
+    const modelKey = `openrouter:${model}`;
+    if (isInCooldown(modelCooldowns, modelKey)) {
+      continue;
+    }
+
     try {
-      const reqBody = {
-        model,
-        temperature,
-        max_tokens: maxTokens,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: prompt },
-        ],
-      };
-      if (model.includes('nemotron-3.5') || model.includes('reasoning')) {
-        reqBody.reasoning = { effort: 'none' };
-      }
-      if (isJson) {
-        reqBody.response_format = { type: 'json_object' };
-      }
+      return await executeWithRetry(
+        async () => {
+          const reqBody = {
+            model,
+            temperature,
+            max_tokens: maxTokens,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: prompt },
+            ],
+          };
+          if (model.includes('nemotron-3.5') || model.includes('reasoning')) {
+            reqBody.reasoning = { effort: 'none' };
+          }
+          if (isJson) {
+            reqBody.response_format = { type: 'json_object' };
+          }
 
-      let response;
-      try {
-        response = await openai.chat.completions.create(reqBody);
-      } catch (rfErr) {
-        if (isJson && String(rfErr?.message || '').toLowerCase().includes('response_format')) {
-          delete reqBody.response_format;
-          response = await openai.chat.completions.create(reqBody);
-        } else {
-          throw rfErr;
-        }
-      }
+          let response;
+          try {
+            response = await openai.chat.completions.create(reqBody, {
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+          } catch (rfErr) {
+            if (isJson && String(rfErr?.message || '').toLowerCase().includes('response_format')) {
+              delete reqBody.response_format;
+              response = await openai.chat.completions.create(reqBody, {
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+            } else {
+              throw rfErr;
+            }
+          }
 
-      const msg = response?.choices?.[0]?.message;
-      const text = msg?.content?.trim() || msg?.reasoning?.trim();
-      if (!text) throw new Error(`Empty response from ${model}`);
+          const msg = response?.choices?.[0]?.message;
+          const text = msg?.content?.trim() || msg?.reasoning?.trim();
+          if (!text) {
+            throw new LLMError(`Empty response from ${model}`, {
+              kind: LLM_ERROR_KINDS.EMPTY_RESPONSE,
+              provider: 'openrouter',
+              model,
+              retryable: true,
+            });
+          }
 
-      const data = isJson ? extractJSON(text) : text;
-      return { data, modelUsed: response.model || model };
+          const data = isJson ? extractJSON(text) : text;
+          return { data, modelUsed: response.model || model, provider: 'openrouter' };
+        },
+        { provider: 'openrouter', model, retries }
+      );
     } catch (err) {
-      lastError = err;
-      const msg = (err.message || '').toLowerCase();
-      if (msg.includes('free-models-per-day') || msg.includes('insufficient credits')) {
-        openRouterExhaustedUntil = Date.now() + 15 * 60_000;
-        console.warn('[LLM Router] OpenRouter daily free quota reached; failing over to Gemini.');
+      const classified = classifyLLMError(err, { provider: 'openrouter', model });
+      lastError = classified;
+
+      if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
+        setCooldown(providerCooldowns, 'openrouter', QUOTA_COOLDOWN_MS);
+        console.warn('[LLM Router] OpenRouter quota exhausted; cooling down for 15m and failing over to Gemini.');
         break;
       }
-      console.warn(`[LLM Router] OpenRouter ${model} failed: ${err.message}`);
+      if (classified.kind === LLM_ERROR_KINDS.RATE_LIMIT) {
+        setCooldown(modelCooldowns, modelKey, RATE_LIMIT_MODEL_COOLDOWN_MS);
+      }
+      console.warn(`[LLM Router] OpenRouter ${model} failed [${classified.kind}]: ${classified.message}`);
     }
   }
 
-  throw lastError || new Error('All OpenRouter models failed');
+  throw (
+    lastError ||
+    new LLMError('All OpenRouter models failed or are in cooldown', {
+      kind: LLM_ERROR_KINDS.RATE_LIMIT,
+      provider: 'openrouter',
+    })
+  );
 }
 
-async function callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast }) {
+async function callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries }) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey.includes('your_')) {
-    throw new Error('GEMINI_API_KEY not configured');
+    throw new LLMError('GEMINI_API_KEY not configured', {
+      kind: LLM_ERROR_KINDS.NOT_CONFIGURED,
+      provider: 'gemini',
+    });
+  }
+  if (isInCooldown(providerCooldowns, 'gemini')) {
+    throw new LLMError('Gemini provider is in cooldown after quota exhaustion', {
+      kind: LLM_ERROR_KINDS.QUOTA_EXHAUSTED,
+      provider: 'gemini',
+    });
   }
 
   const models = fast ? GEMINI_FAST_MODELS : GEMINI_SYNTHESIS_MODELS;
@@ -249,74 +574,143 @@ async function callGemini(prompt, systemInstruction, { isJson, temperature, maxT
 
   let lastError = null;
   for (const model of models) {
+    const modelKey = `gemini:${model}`;
+    if (isInCooldown(modelCooldowns, modelKey)) {
+      continue;
+    }
+
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemInstruction }] },
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature,
-              maxOutputTokens: maxTokens,
-              ...(isJson ? { responseMimeType: 'application/json' } : {}),
-            },
-          }),
-          signal: AbortSignal.timeout(timeoutMs),
-        }
+      return await executeWithRetry(
+        async () => {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                system_instruction: { parts: [{ text: systemInstruction }] },
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: {
+                  temperature,
+                  maxOutputTokens: maxTokens,
+                  ...(isJson ? { responseMimeType: 'application/json' } : {}),
+                },
+              }),
+              signal: AbortSignal.timeout(timeoutMs),
+            }
+          );
+
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const errMsg = json?.error?.message || `Gemini HTTP ${res.status}`;
+            const e = new Error(errMsg);
+            e.status = res.status;
+            throw e;
+          }
+
+          const parts = json?.candidates?.[0]?.content?.parts || [];
+          const text = parts
+            .map((p) => p.text || '')
+            .join('')
+            .trim();
+          if (!text) {
+            throw new LLMError(`Empty response from Gemini ${model}`, {
+              kind: LLM_ERROR_KINDS.EMPTY_RESPONSE,
+              provider: 'gemini',
+              model,
+              retryable: true,
+            });
+          }
+
+          const data = isJson ? extractJSON(text) : text;
+          return { data, modelUsed: `google/${model}`, provider: 'gemini' };
+        },
+        { provider: 'gemini', model, retries }
       );
-
-      const json = await res.json();
-      if (!res.ok) {
-        throw new Error(json?.error?.message || `Gemini HTTP ${res.status}`);
-      }
-
-      const parts = json?.candidates?.[0]?.content?.parts || [];
-      const text = parts
-        .map((p) => p.text || '')
-        .join('')
-        .trim();
-      if (!text) throw new Error(`Empty response from Gemini ${model}`);
-
-      const data = isJson ? extractJSON(text) : text;
-      return { data, modelUsed: `google/${model}` };
     } catch (err) {
-      lastError = err;
-      console.warn(`[LLM Router] Gemini ${model} failed: ${err.message}`);
+      const classified = classifyLLMError(err, { provider: 'gemini', model });
+      lastError = classified;
+
+      if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
+        setCooldown(providerCooldowns, 'gemini', QUOTA_COOLDOWN_MS);
+        console.warn('[LLM Router] Gemini quota exhausted; cooling down for 15m.');
+        break;
+      }
+      if (classified.kind === LLM_ERROR_KINDS.RATE_LIMIT) {
+        setCooldown(modelCooldowns, modelKey, RATE_LIMIT_MODEL_COOLDOWN_MS);
+      }
+      console.warn(`[LLM Router] Gemini ${model} failed [${classified.kind}]: ${classified.message}`);
     }
   }
 
-  throw lastError || new Error('All Gemini models failed');
+  throw (
+    lastError ||
+    new LLMError('All Gemini models failed or are in cooldown', {
+      kind: LLM_ERROR_KINDS.RATE_LIMIT,
+      provider: 'gemini',
+    })
+  );
 }
 
 /**
- * Unified LLM caller: tries OpenRouter (when free quota available), then automatically
- * fails over to Google Gemini API.
+ * Unified LLM caller with:
+ *  - global bounded concurrency (prevents burst 429 storms)
+ *  - bounded retries + exponential backoff with jitter
+ *  - per-provider & per-model cooldowns
+ *  - distinct error classification (QUOTA_EXHAUSTED, RATE_LIMIT, TIMEOUT, MALFORMED_JSON, etc.)
  */
 export async function callUnifiedLLM(
   prompt,
   systemInstruction,
-  { isJson = false, temperature = 0.25, maxTokens = 6000, fast = false } = {}
+  { isJson = false, temperature = 0.25, maxTokens = 6000, fast = false, retries = DEFAULT_RETRIES_PER_MODEL } = {}
 ) {
-  const errors = [];
+  return llmSemaphore.run(async () => {
+    const errors = [];
+    const errorKinds = [];
 
-  if (process.env.OPENROUTER_API_KEY && !process.env.OPENROUTER_API_KEY.includes('your_') && Date.now() >= openRouterExhaustedUntil) {
-    try {
-      return await callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens });
-    } catch (err) {
-      errors.push(`OpenRouter: ${err.message}`);
+    if (
+      process.env.OPENROUTER_API_KEY &&
+      !process.env.OPENROUTER_API_KEY.includes('your_') &&
+      !isInCooldown(providerCooldowns, 'openrouter')
+    ) {
+      try {
+        return await callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+      } catch (err) {
+        const classified = classifyLLMError(err, { provider: 'openrouter' });
+        errors.push(`OpenRouter[${classified.kind}]: ${classified.message}`);
+        errorKinds.push(classified.kind);
+      }
     }
-  }
 
-  if (process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY.includes('your_')) {
-    try {
-      return await callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast });
-    } catch (err) {
-      errors.push(`Gemini: ${err.message}`);
+    if (
+      process.env.GEMINI_API_KEY &&
+      !process.env.GEMINI_API_KEY.includes('your_') &&
+      !isInCooldown(providerCooldowns, 'gemini')
+    ) {
+      try {
+        return await callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+      } catch (err) {
+        const classified = classifyLLMError(err, { provider: 'gemini' });
+        errors.push(`Gemini[${classified.kind}]: ${classified.message}`);
+        errorKinds.push(classified.kind);
+      }
     }
-  }
 
-  throw new Error(`All AI providers failed (${errors.join(' | ') || 'No API keys configured'})`);
+    const primaryKind = errorKinds.includes(LLM_ERROR_KINDS.QUOTA_EXHAUSTED)
+      ? LLM_ERROR_KINDS.QUOTA_EXHAUSTED
+      : errorKinds.includes(LLM_ERROR_KINDS.RATE_LIMIT)
+      ? LLM_ERROR_KINDS.RATE_LIMIT
+      : errorKinds.includes(LLM_ERROR_KINDS.TIMEOUT)
+      ? LLM_ERROR_KINDS.TIMEOUT
+      : errorKinds.includes(LLM_ERROR_KINDS.MALFORMED_JSON)
+      ? LLM_ERROR_KINDS.MALFORMED_JSON
+      : errors.length === 0
+      ? LLM_ERROR_KINDS.NOT_CONFIGURED
+      : LLM_ERROR_KINDS.UNKNOWN;
+
+    throw new LLMError(
+      `All AI providers failed (${errors.join(' | ') || 'No API keys configured or all providers in cooldown'})`,
+      { kind: primaryKind, provider: 'router', retryable: false }
+    );
+  });
 }

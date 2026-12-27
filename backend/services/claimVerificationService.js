@@ -282,13 +282,21 @@ Return ONLY valid JSON:
     );
 
     if (valid.length > 0) {
-      return valid.slice(0, maxClaimsTarget);
+      return { claims: valid.slice(0, maxClaimsTarget), extractionMode: 'llm', extractionError: null };
     }
+    return {
+      claims: extractFallbackClaimsFromSections(sections),
+      extractionMode: 'fallback',
+      extractionError: 'LLM returned 0 valid extracted claims; used deterministic fallback extractor.',
+    };
   } catch (err) {
-    console.warn(`[ClaimVerification] LLM claim extraction fallback: ${err.message}`);
+    console.warn(`[ClaimVerification] LLM claim extraction fallback [${err.kind || 'ERR'}]: ${err.message}`);
+    return {
+      claims: extractFallbackClaimsFromSections(sections),
+      extractionMode: 'fallback',
+      extractionError: `[${err.kind || 'ERROR'}] ${err.message}`,
+    };
   }
-
-  return extractFallbackClaimsFromSections(sections);
 }
 
 /**
@@ -388,7 +396,9 @@ Return ONLY valid JSON:
  * Stage 4C: Detects contradictions across retrieved sources & verified claims.
  */
 async function detectSourceContradictions(sourcesCatalogText, verifiedClaims) {
-  if (!sourcesCatalogText || verifiedClaims.length === 0) return [];
+  if (!sourcesCatalogText || verifiedClaims.length === 0) {
+    return { contradictions: [], status: 'skipped', error: null };
+  }
 
   const compactClaims = verifiedClaims.map((c) => ({
     id: c.id,
@@ -424,10 +434,18 @@ Return ONLY valid JSON:
       maxTokens: 2000,
       fast: true,
     });
-    return Array.isArray(data?.contradictions) ? data.contradictions : [];
+    return {
+      contradictions: Array.isArray(data?.contradictions) ? data.contradictions : [],
+      status: 'passed',
+      error: null,
+    };
   } catch (err) {
-    console.warn(`[ClaimVerification] Contradiction pass skipped: ${err.message}`);
-    return [];
+    console.warn(`[ClaimVerification] Contradiction pass failed [${err.kind || 'ERR'}]: ${err.message}`);
+    return {
+      contradictions: [],
+      status: 'failed',
+      error: `[${err.kind || 'ERROR'}] ${err.message}`,
+    };
   }
 }
 
@@ -674,11 +692,36 @@ export function enforceVerificationGuardrails(
 }
 
 /**
- * Full Stage 4 Pipeline:
+ * Computes fail-safe AUDIT_STATUS strictly from batch & stage outcomes.
+ * Never returns PASSED when any verification batch failed, extraction degraded,
+ * or the contradiction scan failed.
+ */
+export function computeAuditStatus({
+  totalClaims = 0,
+  totalBatches = 0,
+  succeededBatches = 0,
+  failedBatches = 0,
+  extractionMode = 'llm',
+  contradictionScanStatus = 'passed',
+} = {}) {
+  if (totalClaims === 0 || totalBatches === 0) return 'NOT_RUN';
+  if (succeededBatches === 0 && failedBatches > 0) return 'FAILED';
+  if (failedBatches > 0) return 'PARTIAL';
+  if (extractionMode !== 'llm') return 'PARTIAL';
+  if (contradictionScanStatus === 'failed') return 'PARTIAL';
+  return 'PASSED';
+}
+
+/**
+ * Full Stage 4 Pipeline (fail-safe):
  *   1. Extract material factual/numerical/estimate claims
  *   2. Map to retrieved sources & extract exact passages/tables/data points
- *   3. Verify claim entailment & classify confidence
- *   4. Detect cross-source contradictions
+ *   3. Verify claim entailment & classify confidence (tracks failed batches explicitly)
+ *   4. Detect cross-source contradictions (tracks scan status explicitly)
+ *
+ * Returns explicit auditStatus (PASSED | PARTIAL | FAILED | NOT_RUN) and separate
+ * accounting for extracted, verified, partially_supported, estimated, disputed,
+ * unsupported, unverified (failed-batch), and batch failure counts.
  */
 export async function verifyReportClaims({
   sections,
@@ -693,25 +736,41 @@ export async function verifyReportClaims({
 
   if (!Array.isArray(sections) || sections.length === 0 || !Array.isArray(sources) || sources.length === 0) {
     return {
+      auditStatus: 'NOT_RUN',
       claims: [],
       contradictions: [],
+      batchErrors: [],
       stats: {
         totalClaims: 0,
+        extractedClaimsCount: 0,
         verifiedCount: 0,
         partiallySupportedCount: 0,
         estimatedCount: 0,
         disputedCount: 0,
         unsupportedCount: 0,
+        unverifiedCount: 0,
         contradictionCount: 0,
+        totalBatches: 0,
+        succeededBatches: 0,
+        failedBatches: 0,
+        extractionMode: 'none',
+        contradictionScanStatus: 'skipped',
       },
     };
   }
 
   emit('Extracting material factual & numerical claims across exhibits...');
-  const rawClaims = await extractMaterialClaims(sections, depth);
+  const extraction = await extractMaterialClaims(sections, depth);
+  const rawClaims = extraction.claims;
+  const extractionMode = extraction.extractionMode;
 
   const sourcesCatalogText = buildSourceEvidenceCatalog(sources);
   const verificationsByTempId = new Map();
+  const batchErrors = [];
+
+  if (extraction.extractionError) {
+    batchErrors.push(`extraction: ${extraction.extractionError}`);
+  }
 
   emit(`Verifying ${rawClaims.length} material claims against ${sources.length} retrieved sources...`);
   const BATCH_SIZE = 14;
@@ -724,47 +783,55 @@ export async function verifyReportClaims({
     batches.map((b) => verifyClaimsBatch(b.items, b.start, sourcesCatalogText, sections))
   );
 
-  for (const res of batchResults) {
+  let succeededBatches = 0;
+  let failedBatches = 0;
+
+  batchResults.forEach((res, bIdx) => {
     if (res.status === 'fulfilled') {
+      succeededBatches += 1;
       for (const v of res.value) {
         if (Number.isInteger(v?.tempId)) {
           verificationsByTempId.set(v.tempId, v);
         }
       }
     } else {
-      console.warn('[ClaimVerification] Verification batch failed:', res.reason?.message);
+      failedBatches += 1;
+      const errMsg = res.reason?.message || 'Verification batch failed';
+      const errKind = res.reason?.kind || 'ERROR';
+      batchErrors.push(`batch-${bIdx + 1} [${errKind}]: ${errMsg}`);
+      console.warn(`[ClaimVerification] Verification batch ${bIdx + 1}/${batches.length} failed [${errKind}]: ${errMsg}`);
     }
-  }
+  });
 
-  // Fallback mapping for any claim whose LLM verification batch failed
+  // Fail-safe accounting: claims from failed batches MUST remain explicitly UNVERIFIED
+  // (never silently promoted to verified or partially_supported).
+  let unverifiedCount = 0;
   for (let i = 0; i < rawClaims.length; i++) {
     if (verificationsByTempId.has(i)) continue;
+    unverifiedCount += 1;
     const raw = rawClaims[i];
     const candidateId = Array.isArray(raw.citedIds)
       ? raw.citedIds.find((id) => id >= 1 && id <= sources.length)
       : null;
     const src = candidateId ? sources[candidateId - 1] : null;
-    const matchedPassage = src ? findMatchingPassageInSource(raw.claimText, src) : '';
-    const isEst = looksLikeEstimateOrAssumption(raw.claimText) || raw.claimType === 'estimate' || raw.claimType === 'assumption';
+    const isEst =
+      looksLikeEstimateOrAssumption(raw.claimText) ||
+      raw.claimType === 'estimate' ||
+      raw.claimType === 'assumption';
 
     verificationsByTempId.set(i, {
       tempId: i,
       sourceId: src ? src.id : null,
       supportingSourceIds: src ? [src.id] : [],
-      evidenceType: matchedPassage ? 'passage' : 'none',
-      exactEvidence: matchedPassage,
+      evidenceType: 'none',
+      exactEvidence: '',
       dataDate: src?.dataDate || '',
-      verificationStatus: isEst
-        ? 'estimate_or_assumption'
-        : matchedPassage
-        ? 'partially_supported'
-        : 'unverified',
-      confidence: isEst ? 'estimated' : matchedPassage ? 'partially_supported' : 'unsupported',
+      verificationStatus: isEst ? 'estimate_or_assumption' : 'unverified',
+      confidence: isEst ? 'estimated' : 'unsupported',
       explanation: isEst
-        ? 'Modeled estimate or assumption.'
-        : matchedPassage
-        ? `Fallback match against retrieved snippet from ${src.publisher}.`
-        : 'No supporting passage verified in retrieved sources.',
+        ? 'Verification batch failed; claim retained as an unverified modeled estimate/assumption.'
+        : 'Claim was NOT verified because the claim-verification batch failed. Re-run audit before relying on this claim.',
+      _batchFailed: true,
     });
   }
 
@@ -776,26 +843,55 @@ export async function verifyReportClaims({
     sourceId: verificationsByTempId.get(idx)?.sourceId ?? null,
     confidence: verificationsByTempId.get(idx)?.confidence ?? 'unsupported',
   }));
-  const rawContradictions = await detectSourceContradictions(sourcesCatalogText, provisionalClaims);
+  const contradictionScan = await detectSourceContradictions(sourcesCatalogText, provisionalClaims);
+  if (contradictionScan.error) {
+    batchErrors.push(`contradiction-scan: ${contradictionScan.error}`);
+  }
 
   const { claims, contradictions } = enforceVerificationGuardrails(
     rawClaims,
     verificationsByTempId,
-    rawContradictions,
+    contradictionScan.contradictions,
     sources,
     sections,
     calculationModels
   );
 
+  // Preserve explicit batch-failure unverified status even after guardrails
+  for (let i = 0; i < claims.length; i++) {
+    if (verificationsByTempId.get(i)?._batchFailed) {
+      const isEst = claims[i].claimType === 'estimate' || claims[i].claimType === 'assumption';
+      claims[i].verificationStatus = isEst ? 'estimate_or_assumption' : 'unverified';
+      claims[i].confidence = isEst ? 'estimated' : 'unsupported';
+      claims[i].exactEvidence = 'Audit incomplete: verification batch failed before checking source passages.';
+    }
+  }
+
+  const auditStatus = computeAuditStatus({
+    totalClaims: rawClaims.length,
+    totalBatches: batches.length,
+    succeededBatches,
+    failedBatches,
+    extractionMode,
+    contradictionScanStatus: contradictionScan.status,
+  });
+
   const stats = {
     totalClaims: claims.length,
+    extractedClaimsCount: rawClaims.length,
     verifiedCount: claims.filter((c) => c.confidence === 'verified').length,
     partiallySupportedCount: claims.filter((c) => c.confidence === 'partially_supported').length,
     estimatedCount: claims.filter((c) => c.confidence === 'estimated').length,
     disputedCount: claims.filter((c) => c.confidence === 'disputed').length,
     unsupportedCount: claims.filter((c) => c.confidence === 'unsupported').length,
+    unverifiedCount,
     contradictionCount: contradictions.length,
+    totalBatches: batches.length,
+    succeededBatches,
+    failedBatches,
+    extractionMode,
+    contradictionScanStatus: contradictionScan.status,
   };
 
-  return { claims, contradictions, stats };
+  return { auditStatus, claims, contradictions, batchErrors, stats };
 }

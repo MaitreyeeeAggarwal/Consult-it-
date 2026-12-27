@@ -4,6 +4,7 @@ import ReportForm from './components/ReportForm'
 import ReportLoading from './components/ReportLoading'
 import ReportView from './components/ReportView'
 import ReportHistory from './components/ReportHistory'
+import ResearchPlannerView from './components/ResearchPlannerView'
 import { SAMPLE_REPORT_PAYLOAD } from './data/sampleReport'
 
 const CACHE_KEY = 'consultit_reports_cache'
@@ -35,6 +36,8 @@ function App() {
   const [reportData, setReportData] = useState(null)
   const [error, setError] = useState(null)
   const [errorCode, setErrorCode] = useState(null)
+  const [persistenceStatus, setPersistenceStatus] = useState('PENDING') // SAVED | PENDING | FAILED
+  const [persistenceError, setPersistenceError] = useState(null)
   const [streamStatus, setStreamStatus] = useState({
     stage: 'init',
     progress: 0,
@@ -52,6 +55,43 @@ function App() {
     }
     return id
   })
+
+  const persistReportToRemote = async (payload, fallbackForm) => {
+    setPersistenceStatus('PENDING')
+    setPersistenceError(null)
+    try {
+      const saveRes = await fetch('/api/reports/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: guestId,
+          company: payload.company || fallbackForm.company,
+          report: payload.report,
+          report_type: payload.type || fallbackForm.type,
+          geography: payload.geography || fallbackForm.geography,
+          depth: payload.depth || fallbackForm.depth,
+        }),
+      })
+      const saveJson = await saveRes.json().catch(() => ({}))
+      if (!saveRes.ok) {
+        throw new Error(saveJson?.error || saveJson?.details || `Save failed (${saveRes.status})`)
+      }
+      setPersistenceStatus('SAVED')
+      setPersistenceError(null)
+      saveToLocalCache({
+        id: payload.report?.reportId || `local_${Date.now()}`,
+        user_id: guestId,
+        company: payload.company || fallbackForm.company,
+        report_type: payload.type || fallbackForm.type,
+        created_at: new Date().toISOString(),
+        content: { ...payload.report, persistence_status: 'SAVED' },
+      })
+    } catch (e) {
+      console.warn('Remote DB save failed (report preserved locally):', e.message)
+      setPersistenceStatus('FAILED')
+      setPersistenceError(e.message)
+    }
+  }
 
   const handleFormSubmit = async (data) => {
     setFormData(data)
@@ -156,19 +196,8 @@ function App() {
         content: finalPayload.report,
       })
 
-      // Auto-save to Supabase backend
-      fetch('/api/reports/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user_id: guestId,
-          company: finalPayload.company || data.company,
-          report: finalPayload.report,
-          report_type: finalPayload.type || data.type,
-          geography: finalPayload.geography || data.geography,
-          depth: finalPayload.depth || data.depth,
-        }),
-      }).catch((e) => console.warn('Remote DB save skipped:', e))
+      // Persist to Supabase with explicit SAVED / FAILED status (never silent)
+      persistReportToRemote(finalPayload, data)
     } catch (err) {
       console.error('Report generation failed:', err)
       setError(err.message)
@@ -210,9 +239,22 @@ function App() {
           type={reportData?.type || formData.type}
           geography={reportData?.geography || formData.geography}
           depth={reportData?.depth || formData.depth}
+          persistenceStatus={reportData?.report?.persistence_status === 'SAVED' ? 'SAVED' : persistenceStatus}
+          persistenceError={persistenceError}
+          onRetrySave={reportData ? () => persistReportToRemote(reportData, formData) : null}
           onHome={() => setStep('landing')}
           onNewReport={() => setStep('form')}
           onViewHistory={() => setStep('history')}
+          onPlanInterviews={() => setStep('planner')}
+        />
+      )}
+      {step === 'planner' && (
+        <ResearchPlannerView
+          company={reportData?.company || formData.company}
+          geography={reportData?.geography || formData.geography}
+          dossier={reportData?.report}
+          onBack={() => setStep('result')}
+          onHome={() => setStep('landing')}
         />
       )}
       {step === 'error' && (
@@ -253,6 +295,8 @@ function App() {
           onBack={() => setStep('landing')}
           onNewReport={() => setStep('form')}
           onSelectReport={(saved) => {
+            setPersistenceStatus(saved.content?.persistence_status || 'SAVED')
+            setPersistenceError(null)
             setReportData({
               company: saved.company,
               type: saved.report_type || saved.content?.meta?.type,
