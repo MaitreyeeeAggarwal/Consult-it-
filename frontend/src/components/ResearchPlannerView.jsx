@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { apiUrl } from '../config/api';
 
 const PHASE_LABELS = {
   introduction: 'Introduction & Consent',
@@ -173,7 +174,7 @@ export default function ResearchPlannerView({
           }
         : null;
 
-      const res = await fetch('/api/research-plans', {
+      const res = await fetch(apiUrl('/api/research-plans'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -204,7 +205,7 @@ export default function ResearchPlannerView({
     setError('');
     setGeneratingGuide(true);
     try {
-      const res = await fetch(`/api/research-plans/${blueprint.planId}/generate-interview`, {
+      const res = await fetch(apiUrl(`/api/research-plans/${blueprint.planId}/generate-interview`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -246,7 +247,7 @@ export default function ResearchPlannerView({
     setApproving(true);
     try {
       // Save latest edits first (creates new draft version if previously approved)
-      const patchRes = await fetch(`/api/interview-plans/${interviewPlan.planId}`, {
+      const patchRes = await fetch(apiUrl(`/api/interview-plans/${interviewPlan.planId}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -257,7 +258,7 @@ export default function ResearchPlannerView({
       const patched = await patchRes.json();
       if (!patchRes.ok) throw new Error(patched.error || 'Failed to save edits');
 
-      const appRes = await fetch(`/api/interview-plans/${patched.planId}/approve`, {
+      const appRes = await fetch(apiUrl(`/api/interview-plans/${patched.planId}/approve`), {
         method: 'POST',
       });
       const approved = await appRes.json();
@@ -277,7 +278,7 @@ export default function ResearchPlannerView({
     setError('');
     setCreatingCampaign(true);
     try {
-      const res = await fetch('/api/campaigns', {
+      const res = await fetch(apiUrl('/api/campaigns'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

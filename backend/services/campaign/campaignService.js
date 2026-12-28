@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
 import { getInterviewPlan } from '../interviewDesigner/interviewDesignerService.js';
 import { CampaignSchema } from './campaignSchemas.js';
-
-const campaignsStore = new Map();
+import { campaignRepository } from '../../repositories/campaignRepository.js';
 
 function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -11,8 +10,9 @@ function makeId(prefix) {
 /**
  * Creates a pilot Campaign from a frozen, APPROVED InterviewPlan.
  * Rejects draft/archived plans so launched campaigns never compare inconsistent guides.
+ * Persists durably to Supabase; throws PersistenceError if DB write fails.
  */
-export function createCampaign({
+export async function createCampaign({
   interviewPlanId,
   name,
   targetSegment,
@@ -21,7 +21,7 @@ export function createCampaign({
   callingSchedule = '',
   checklist = {},
 }) {
-  const plan = getInterviewPlan(interviewPlanId);
+  const plan = await getInterviewPlan(interviewPlanId);
   if (!plan) {
     const err = new Error(`Interview plan "${interviewPlanId}" not found.`);
     err.status = 404;
@@ -71,16 +71,44 @@ export function createCampaign({
     updatedAt: now,
   });
 
-  campaignsStore.set(campaign.campaignId, campaign);
-  return campaign;
+  await campaignRepository.save(campaign);
+  return { ...campaign, persistence_status: 'SAVED' };
 }
 
-export function getCampaign(campaignId) {
-  return campaignsStore.get(campaignId) || null;
+export async function getCampaign(campaignId) {
+  return campaignRepository.findById(campaignId);
 }
 
-export function listCampaigns() {
-  return Array.from(campaignsStore.values()).sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt)
-  );
+export async function listCampaigns() {
+  return campaignRepository.list();
+}
+
+export async function addCampaignParticipant({
+  campaignId,
+  displayName,
+  phoneE164,
+  segment,
+  eligibilityStatus = 'eligible',
+  optedOut = false,
+}) {
+  const campaign = await campaignRepository.findById(campaignId);
+  if (!campaign) {
+    const err = new Error(`Campaign "${campaignId}" not found.`);
+    err.status = 404;
+    throw err;
+  }
+
+  return campaignRepository.saveParticipant({
+    participantId: makeId('part'),
+    campaignId,
+    displayName: displayName ? String(displayName).trim() : null,
+    phoneE164: phoneE164 ? String(phoneE164).trim() : null,
+    segment: segment ? String(segment).trim() : campaign.targetSegment,
+    eligibilityStatus,
+    optedOut,
+  });
+}
+
+export async function listCampaignParticipants(campaignId) {
+  return campaignRepository.listParticipants(campaignId);
 }

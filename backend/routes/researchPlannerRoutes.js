@@ -9,10 +9,18 @@ import {
   generateInterviewPlan,
   listInterviewPlansForResearchPlan,
 } from '../services/interviewDesigner/interviewDesignerService.js';
+import { PersistenceError } from '../repositories/persistenceUtils.js';
 
 const router = express.Router();
 
-// POST /api/research-plans — Create a Research Blueprint from objective + secondary dossier
+function sendError(res, err, fallbackMsg) {
+  if (err instanceof PersistenceError) {
+    return res.status(err.status || 503).json(err.toJSON());
+  }
+  return res.status(err.status || 500).json({ error: err.message || fallbackMsg });
+}
+
+// POST /api/research-plans — Create & persist a Research Blueprint
 router.post('/research-plans', async (req, res) => {
   try {
     const {
@@ -46,35 +54,43 @@ router.post('/research-plans', async (req, res) => {
     res.status(201).json(blueprint);
   } catch (err) {
     console.error('[ResearchPlannerRoutes] POST /research-plans failed:', err);
-    res.status(err.status || 500).json({ error: err.message || 'Failed to create research plan.' });
+    sendError(res, err, 'Failed to create research plan.');
   }
 });
 
-// GET /api/research-plans — List created plans
-router.get('/research-plans', (_req, res) => {
-  res.json(listResearchPlans());
+// GET /api/research-plans — List persisted plans
+router.get('/research-plans', async (_req, res) => {
+  try {
+    res.json(await listResearchPlans());
+  } catch (err) {
+    sendError(res, err, 'Failed to list research plans.');
+  }
 });
 
 // GET /api/research-plans/:id — Retrieve a blueprint and its interview plans
-router.get('/research-plans/:id', (req, res) => {
-  const plan = getResearchPlan(req.params.id);
-  if (!plan) return res.status(404).json({ error: 'Research plan not found.' });
-  const interviewPlans = listInterviewPlansForResearchPlan(plan.planId);
-  res.json({ ...plan, interviewPlans });
-});
-
-// PATCH /api/research-plans/:id — Edit hypotheses, gaps, or objectives
-router.patch('/research-plans/:id', (req, res) => {
+router.get('/research-plans/:id', async (req, res) => {
   try {
-    const updated = updateResearchPlan(req.params.id, req.body || {});
-    if (!updated) return res.status(404).json({ error: 'Research plan not found.' });
-    res.json(updated);
+    const plan = await getResearchPlan(req.params.id);
+    if (!plan) return res.status(404).json({ error: 'Research plan not found.' });
+    const interviewPlans = await listInterviewPlansForResearchPlan(plan.planId);
+    res.json({ ...plan, interviewPlans });
   } catch (err) {
-    res.status(400).json({ error: err.message || 'Invalid research plan update.' });
+    sendError(res, err, 'Failed to retrieve research plan.');
   }
 });
 
-// POST /api/research-plans/:id/generate-interview — Generate a draft InterviewPlan
+// PATCH /api/research-plans/:id — Edit hypotheses, gaps, or objectives
+router.patch('/research-plans/:id', async (req, res) => {
+  try {
+    const updated = await updateResearchPlan(req.params.id, req.body || {});
+    if (!updated) return res.status(404).json({ error: 'Research plan not found.' });
+    res.json(updated);
+  } catch (err) {
+    sendError(res, err, 'Invalid research plan update.');
+  }
+});
+
+// POST /api/research-plans/:id/generate-interview — Generate & persist a draft InterviewPlan
 router.post('/research-plans/:id/generate-interview', async (req, res) => {
   try {
     const { researchMode, durationMinutes, maxQuestions } = req.body || {};
@@ -87,7 +103,7 @@ router.post('/research-plans/:id/generate-interview', async (req, res) => {
     res.status(201).json(interviewPlan);
   } catch (err) {
     console.error('[ResearchPlannerRoutes] generate-interview failed:', err);
-    res.status(err.status || 500).json({ error: err.message || 'Failed to generate interview plan.' });
+    sendError(res, err, 'Failed to generate interview plan.');
   }
 });
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { apiUrl } from '../config/api';
 
 const CACHE_KEY = 'consultit_reports_cache';
 
@@ -29,7 +30,7 @@ export default function ReportHistory({ userId, onSelectReport, onBack, onNewRep
       }
 
       try {
-        const res = await fetch(`/api/reports?user_id=${encodeURIComponent(userId)}`);
+        const res = await fetch(apiUrl(`/api/reports?user_id=${encodeURIComponent(userId)}`));
         if (!res.ok) throw new Error('Remote database unavailable; showing locally cached dossiers.');
         const remote = await res.json();
         const combined = [...(Array.isArray(remote) ? remote : [])];

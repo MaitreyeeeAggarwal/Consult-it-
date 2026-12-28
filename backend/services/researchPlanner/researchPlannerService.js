@@ -3,9 +3,7 @@ import { ResearchBriefSchema, ResearchBlueprintSchema, LearningObjectiveSchema }
 import { mapDossierToEvidenceInventory, buildEvidenceAssessmentSummary } from './evidenceMapper.js';
 import { generateHypotheses } from './hypothesisGenerator.js';
 import { detectInformationGaps } from './informationGapDetector.js';
-
-// In-memory store so Research Plans work cleanly even when Supabase DNS is offline
-const researchPlansStore = new Map();
+import { researchPlanRepository } from '../../repositories/researchPlanRepository.js';
 
 function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -130,22 +128,20 @@ export async function createResearchPlan({
     updatedAt: now,
   });
 
-  researchPlansStore.set(planId, blueprint);
-  return blueprint;
+  await researchPlanRepository.save(blueprint);
+  return { ...blueprint, persistence_status: 'SAVED' };
 }
 
-export function getResearchPlan(planId) {
-  return researchPlansStore.get(planId) || null;
+export async function getResearchPlan(planId) {
+  return researchPlanRepository.findById(planId);
 }
 
-export function listResearchPlans() {
-  return Array.from(researchPlansStore.values()).sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt)
-  );
+export async function listResearchPlans() {
+  return researchPlanRepository.list();
 }
 
-export function updateResearchPlan(planId, patch = {}) {
-  const existing = researchPlansStore.get(planId);
+export async function updateResearchPlan(planId, patch = {}) {
+  const existing = await researchPlanRepository.findById(planId);
   if (!existing) return null;
 
   const updated = ResearchBlueprintSchema.parse({
@@ -159,6 +155,6 @@ export function updateResearchPlan(planId, patch = {}) {
     updatedAt: new Date().toISOString(),
   });
 
-  researchPlansStore.set(planId, updated);
-  return updated;
+  await researchPlanRepository.save(updated);
+  return { ...updated, persistence_status: 'SAVED' };
 }

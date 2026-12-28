@@ -6,6 +6,7 @@ import ReportView from './components/ReportView'
 import ReportHistory from './components/ReportHistory'
 import ResearchPlannerView from './components/ResearchPlannerView'
 import { SAMPLE_REPORT_PAYLOAD } from './data/sampleReport'
+import { apiUrl } from './config/api'
 
 const CACHE_KEY = 'consultit_reports_cache'
 
@@ -60,7 +61,7 @@ function App() {
     setPersistenceStatus('PENDING')
     setPersistenceError(null)
     try {
-      const saveRes = await fetch('/api/reports/save', {
+      const saveRes = await fetch(apiUrl('/api/reports/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -107,7 +108,7 @@ function App() {
     })
 
     try {
-      const res = await fetch('/api/reports/generate-stream', {
+      const res = await fetch(apiUrl('/api/reports/generate-stream'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),

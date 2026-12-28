@@ -4,8 +4,7 @@ import { InterviewPlanSchema, InterviewQuestionSchema } from './interviewSchemas
 import { generateQuestionCandidates } from './questionGenerator.js';
 import { evaluateQuestionCandidates } from './questionEvaluator.js';
 import { assembleInterviewGuide } from './interviewGuideAssembler.js';
-
-const interviewPlansStore = new Map();
+import { interviewPlanRepository } from '../../repositories/interviewPlanRepository.js';
 
 function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -24,7 +23,7 @@ export async function generateInterviewPlan({
   durationMinutes,
   maxQuestions = 12,
 }) {
-  const blueprint = getResearchPlan(researchPlanId);
+  const blueprint = await getResearchPlan(researchPlanId);
   if (!blueprint) {
     const err = new Error(`Research plan "${researchPlanId}" not found.`);
     err.status = 404;
@@ -110,26 +109,24 @@ export async function generateInterviewPlan({
     updatedAt: now,
   });
 
-  interviewPlansStore.set(planId, interviewPlan);
-  return interviewPlan;
+  await interviewPlanRepository.save(interviewPlan);
+  return { ...interviewPlan, persistence_status: 'SAVED' };
 }
 
-export function getInterviewPlan(planId) {
-  return interviewPlansStore.get(planId) || null;
+export async function getInterviewPlan(planId) {
+  return interviewPlanRepository.findById(planId);
 }
 
-export function listInterviewPlansForResearchPlan(researchPlanId) {
-  return Array.from(interviewPlansStore.values())
-    .filter((p) => p.researchPlanId === researchPlanId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+export async function listInterviewPlansForResearchPlan(researchPlanId) {
+  return interviewPlanRepository.listByResearchPlan(researchPlanId);
 }
 
 /**
  * Updates a draft InterviewPlan.
  * Approved plans are immutable — editing an approved plan creates a new draft version.
  */
-export function updateInterviewPlan(planId, patch = {}) {
-  const existing = interviewPlansStore.get(planId);
+export async function updateInterviewPlan(planId, patch = {}) {
+  const existing = await interviewPlanRepository.findById(planId);
   if (!existing) return null;
 
   const isEditingApproved = existing.status === 'approved';
@@ -158,17 +155,17 @@ export function updateInterviewPlan(planId, patch = {}) {
     updatedAt: new Date().toISOString(),
   });
 
-  interviewPlansStore.set(targetPlanId, updated);
-  return updated;
+  await interviewPlanRepository.save(updated);
+  return { ...updated, persistence_status: 'SAVED' };
 }
 
 /**
  * Freezes and approves an InterviewPlan so Campaign Manager can consume an immutable version.
  */
-export function approveInterviewPlan(planId) {
-  const existing = interviewPlansStore.get(planId);
+export async function approveInterviewPlan(planId) {
+  const existing = await interviewPlanRepository.findById(planId);
   if (!existing) return null;
-  if (existing.status === 'approved') return existing;
+  if (existing.status === 'approved') return { ...existing, persistence_status: 'SAVED' };
 
   const approved = InterviewPlanSchema.parse({
     ...existing,
@@ -177,6 +174,6 @@ export function approveInterviewPlan(planId) {
     updatedAt: new Date().toISOString(),
   });
 
-  interviewPlansStore.set(planId, approved);
-  return approved;
+  await interviewPlanRepository.save(approved);
+  return { ...approved, persistence_status: 'SAVED' };
 }

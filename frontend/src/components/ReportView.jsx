@@ -19,6 +19,7 @@ import {
 import { exportReportAsWord, exportReportAsPdf, buildExportFileName } from '../utils/reportExport';
 import EvidencePanel, { getConfidenceMeta } from './EvidencePanel';
 import StrategicOptionsExhibit from './StrategicOptionsExhibit';
+import { apiUrl } from '../config/api';
 
 const GOLD = '#c8a84b';
 const NAVY = '#0b253a';
@@ -1876,7 +1877,7 @@ export default function ReportView({
     setChatInput('');
     setChatLoading(true);
     try {
-      const res = await fetch('/api/reports/ask', {
+      const res = await fetch(apiUrl('/api/reports/ask'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,4 +1,5 @@
 // ConsultIt API Server — reloaded to pick up new .env
+import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -6,6 +7,8 @@ import reportRoutes from './routes/reportRoutes.js';
 import researchPlannerRoutes from './routes/researchPlannerRoutes.js';
 import interviewRoutes from './routes/interviewRoutes.js';
 import campaignRoutes from './routes/campaignRoutes.js';
+import voiceRoutes from './routes/voiceRoutes.js';
+import { attachVoiceWebSocketServer } from './services/voice/voiceWebSocket.js';
 
 // Load environment variables — override:true ensures new .env values are always picked up on reload
 dotenv.config({ override: true });
@@ -22,6 +25,7 @@ app.use('/api', reportRoutes);
 app.use('/api', researchPlannerRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', campaignRoutes);
+app.use('/api', voiceRoutes);
 
 // Basic health check route
 app.get('/', (req, res) => {
@@ -46,6 +50,9 @@ process.on('uncaughtException', (err) => {
   console.error('[Server] Uncaught Exception:', err);
 });
 
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+const server = http.createServer(app);
+attachVoiceWebSocketServer(server);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server is running on 0.0.0.0:${PORT} (HTTP + ConversationRelay WS at /api/voice/ws)`);
 });
