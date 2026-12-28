@@ -668,9 +668,10 @@ async function callGemini(prompt, systemInstruction, { isJson, temperature, maxT
       lastError = classified;
 
       if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
-        setCooldown(providerCooldowns, 'gemini', QUOTA_COOLDOWN_MS);
-        console.warn('[LLM Router] Gemini quota exhausted; cooling down for 15m.');
-        break;
+        // Cool down ONLY this model so other Gemini models with separate daily quotas can still run
+        setCooldown(modelCooldowns, modelKey, QUOTA_COOLDOWN_MS);
+        console.warn(`[LLM Router] Gemini ${model} quota exhausted; cooling down model for 15m and trying next model.`);
+        continue;
       }
       if (classified.kind === LLM_ERROR_KINDS.RATE_LIMIT) {
         setCooldown(modelCooldowns, modelKey, RATE_LIMIT_MODEL_COOLDOWN_MS);
@@ -704,11 +705,7 @@ export async function callUnifiedLLM(
     const errors = [];
     const errorKinds = [];
 
-    if (
-      process.env.OPENROUTER_API_KEY &&
-      !process.env.OPENROUTER_API_KEY.includes('your_') &&
-      !isInCooldown(providerCooldowns, 'openrouter')
-    ) {
+    if (getOpenRouterApiKeys().length > 0) {
       try {
         return await callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
       } catch (err) {
