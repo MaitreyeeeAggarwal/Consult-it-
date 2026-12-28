@@ -206,6 +206,33 @@ function setCooldown(map, key, durationMs) {
   map.set(key, Date.now() + durationMs);
 }
 
+function getOpenRouterApiKeys() {
+  const candidates = [
+    { label: 'OPENROUTER_API_KEY', key: process.env.OPENROUTER_API_KEY },
+    { label: 'OPENROUTER_API_KEY_FALLBACK', key: process.env.OPENROUTER_API_KEY_FALLBACK },
+    { label: 'OPENROUTER_API_KEY_2', key: process.env.OPENROUTER_API_KEY_2 },
+    { label: 'OPENROUTER_API_KEY_3', key: process.env.OPENROUTER_API_KEY_3 },
+  ];
+
+  // Optional comma-separated list: OPENROUTER_API_KEYS=sk-or-...,sk-or-...
+  if (process.env.OPENROUTER_API_KEYS) {
+    const extras = process.env.OPENROUTER_API_KEYS.split(',');
+    extras.forEach((k, idx) => {
+      candidates.push({ label: `OPENROUTER_API_KEYS[${idx}]`, key: k });
+    });
+  }
+
+  const seen = new Set();
+  const keys = [];
+  for (const item of candidates) {
+    const cleaned = String(item.key || '').trim();
+    if (!cleaned || cleaned.includes('your_') || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    keys.push({ label: item.label, key: cleaned });
+  }
+  return keys;
+}
+
 export function getLLMHealthSnapshot() {
   const now = Date.now();
   const activeProviderCooldowns = {};
@@ -220,6 +247,7 @@ export function getLLMHealthSnapshot() {
     maxConcurrency: llmSemaphore.maxConcurrent,
     activeRequests: llmSemaphore.active,
     queuedRequests: llmSemaphore.queue.length,
+    openRouterKeysConfigured: getOpenRouterApiKeys().length,
     providerCooldownSeconds: activeProviderCooldowns,
     modelCooldownSeconds: activeModelCooldowns,
   };
@@ -445,110 +473,118 @@ async function executeWithRetry(fn, { provider, model, retries = DEFAULT_RETRIES
 }
 
 async function callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries }) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey || apiKey.includes('your_')) {
+  const apiKeys = getOpenRouterApiKeys();
+  if (apiKeys.length === 0) {
     throw new LLMError('OPENROUTER_API_KEY not configured', {
       kind: LLM_ERROR_KINDS.NOT_CONFIGURED,
       provider: 'openrouter',
     });
   }
-  if (isInCooldown(providerCooldowns, 'openrouter')) {
-    throw new LLMError('OpenRouter provider is in cooldown after quota exhaustion', {
-      kind: LLM_ERROR_KINDS.QUOTA_EXHAUSTED,
-      provider: 'openrouter',
-    });
-  }
 
   const timeoutMs = fast ? 35000 : 75000;
-  const openai = new OpenAI({
-    apiKey,
-    baseURL: 'https://openrouter.ai/api/v1',
-    timeout: timeoutMs,
-    maxRetries: 0, // We manage bounded retries & backoff ourselves
-    defaultHeaders: {
-      'HTTP-Referer': 'http://localhost:5000',
-      'X-Title': 'ConsultIt Research Engine',
-    },
-  });
-
   let lastError = null;
-  for (const model of OPENROUTER_FREE_MODELS) {
-    const modelKey = `openrouter:${model}`;
-    if (isInCooldown(modelCooldowns, modelKey)) {
+
+  for (let keyIdx = 0; keyIdx < apiKeys.length; keyIdx++) {
+    const { label: keyLabel, key: apiKey } = apiKeys[keyIdx];
+    const keyCooldownId = `openrouter:${keyLabel}`;
+    if (isInCooldown(providerCooldowns, keyCooldownId)) {
       continue;
     }
 
-    try {
-      return await executeWithRetry(
-        async () => {
-          const reqBody = {
-            model,
-            temperature,
-            max_tokens: maxTokens,
-            messages: [
-              { role: 'system', content: systemInstruction },
-              { role: 'user', content: prompt },
-            ],
-          };
-          if (model.includes('nemotron-3.5') || model.includes('reasoning')) {
-            reqBody.reasoning = { effort: 'none' };
-          }
-          if (isJson) {
-            reqBody.response_format = { type: 'json_object' };
-          }
+    const openai = new OpenAI({
+      apiKey,
+      baseURL: 'https://openrouter.ai/api/v1',
+      timeout: timeoutMs,
+      maxRetries: 0, // We manage bounded retries & backoff ourselves
+      defaultHeaders: {
+        'HTTP-Referer': process.env.PUBLIC_BASE_URL || 'http://localhost:5000',
+        'X-Title': 'ConsultIt Research Engine',
+      },
+    });
 
-          let response;
-          try {
-            response = await openai.chat.completions.create(reqBody, {
-              signal: AbortSignal.timeout(timeoutMs),
-            });
-          } catch (rfErr) {
-            if (isJson && String(rfErr?.message || '').toLowerCase().includes('response_format')) {
-              delete reqBody.response_format;
+    for (const model of OPENROUTER_FREE_MODELS) {
+      const modelKey = `${keyCooldownId}:${model}`;
+      if (isInCooldown(modelCooldowns, modelKey)) {
+        continue;
+      }
+
+      try {
+        return await executeWithRetry(
+          async () => {
+            const reqBody = {
+              model,
+              temperature,
+              max_tokens: maxTokens,
+              messages: [
+                { role: 'system', content: systemInstruction },
+                { role: 'user', content: prompt },
+              ],
+            };
+            if (model.includes('nemotron-3.5') || model.includes('reasoning')) {
+              reqBody.reasoning = { effort: 'none' };
+            }
+            if (isJson) {
+              reqBody.response_format = { type: 'json_object' };
+            }
+
+            let response;
+            try {
               response = await openai.chat.completions.create(reqBody, {
                 signal: AbortSignal.timeout(timeoutMs),
               });
-            } else {
-              throw rfErr;
+            } catch (rfErr) {
+              if (isJson && String(rfErr?.message || '').toLowerCase().includes('response_format')) {
+                delete reqBody.response_format;
+                response = await openai.chat.completions.create(reqBody, {
+                  signal: AbortSignal.timeout(timeoutMs),
+                });
+              } else {
+                throw rfErr;
+              }
             }
-          }
 
-          const msg = response?.choices?.[0]?.message;
-          const text = msg?.content?.trim() || msg?.reasoning?.trim();
-          if (!text) {
-            throw new LLMError(`Empty response from ${model}`, {
-              kind: LLM_ERROR_KINDS.EMPTY_RESPONSE,
-              provider: 'openrouter',
-              model,
-              retryable: true,
-            });
-          }
+            const msg = response?.choices?.[0]?.message;
+            const text = msg?.content?.trim() || msg?.reasoning?.trim();
+            if (!text) {
+              throw new LLMError(`Empty response from ${model}`, {
+                kind: LLM_ERROR_KINDS.EMPTY_RESPONSE,
+                provider: 'openrouter',
+                model,
+                retryable: true,
+              });
+            }
 
-          const data = isJson ? extractJSON(text) : text;
-          return { data, modelUsed: response.model || model, provider: 'openrouter' };
-        },
-        { provider: 'openrouter', model, retries }
-      );
-    } catch (err) {
-      const classified = classifyLLMError(err, { provider: 'openrouter', model });
-      lastError = classified;
+            const data = isJson ? extractJSON(text) : text;
+            return { data, modelUsed: response.model || model, provider: 'openrouter', keyUsed: keyLabel };
+          },
+          { provider: 'openrouter', model, retries }
+        );
+      } catch (err) {
+        const classified = classifyLLMError(err, { provider: 'openrouter', model });
+        lastError = classified;
 
-      if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
-        setCooldown(providerCooldowns, 'openrouter', QUOTA_COOLDOWN_MS);
-        console.warn('[LLM Router] OpenRouter quota exhausted; cooling down for 15m and failing over to Gemini.');
-        break;
+        if (classified.kind === LLM_ERROR_KINDS.QUOTA_EXHAUSTED) {
+          setCooldown(providerCooldowns, keyCooldownId, QUOTA_COOLDOWN_MS);
+          const hasNextKey = keyIdx < apiKeys.length - 1;
+          console.warn(
+            `[LLM Router] OpenRouter ${keyLabel} quota exhausted; cooling down for 15m and failing over to ${
+              hasNextKey ? 'next OpenRouter key' : 'Gemini'
+            }.`
+          );
+          break;
+        }
+        if (classified.kind === LLM_ERROR_KINDS.RATE_LIMIT) {
+          setCooldown(modelCooldowns, modelKey, RATE_LIMIT_MODEL_COOLDOWN_MS);
+        }
+        console.warn(`[LLM Router] OpenRouter (${keyLabel}) ${model} failed [${classified.kind}]: ${classified.message}`);
       }
-      if (classified.kind === LLM_ERROR_KINDS.RATE_LIMIT) {
-        setCooldown(modelCooldowns, modelKey, RATE_LIMIT_MODEL_COOLDOWN_MS);
-      }
-      console.warn(`[LLM Router] OpenRouter ${model} failed [${classified.kind}]: ${classified.message}`);
     }
   }
 
   throw (
     lastError ||
-    new LLMError('All OpenRouter models failed or are in cooldown', {
-      kind: LLM_ERROR_KINDS.RATE_LIMIT,
+    new LLMError('All OpenRouter keys/models failed or are in cooldown', {
+      kind: LLM_ERROR_KINDS.QUOTA_EXHAUSTED,
       provider: 'openrouter',
     })
   );
