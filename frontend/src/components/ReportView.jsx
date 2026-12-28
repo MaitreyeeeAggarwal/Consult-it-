@@ -894,9 +894,34 @@ const renderCompetitorTable = (section, onSelectCitation) => (
                             <CitationText text={cell.label} onSelectCitation={onSelectCitation} />
                           </span>
                         )}
+                        {cell.score === undefined && !cell.label && (
+                          <div className="space-y-0.5 text-[11px] text-gray-600">
+                            {Object.entries(cell).map(([ck, cv]) => (
+                              <div key={ck}>
+                                <span className="font-semibold text-[#0b253a]">{humanizeKey(ck)}:</span>{' '}
+                                <span>{typeof cv === 'object' ? Object.values(cv || {}).join(', ') : String(cv)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     ) : (
-                      <CitationText text={String(cell)} onSelectCitation={onSelectCitation} />
+                      (() => {
+                        const parsedCell = tryParseJsonString(cell);
+                        if (parsedCell) {
+                          return (
+                            <div className="space-y-0.5 text-[11px] text-gray-600">
+                              {Object.entries(parsedCell).map(([ck, cv]) => (
+                                <div key={ck}>
+                                  <span className="font-semibold text-[#0b253a]">{humanizeKey(ck)}:</span>{' '}
+                                  <span>{typeof cv === 'object' ? Object.values(cv || {}).join(', ') : String(cv)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        }
+                        return <CitationText text={String(cell)} onSelectCitation={onSelectCitation} />;
+                      })()
                     )}
                   </td>
                 );
@@ -1531,9 +1556,97 @@ const renderGtmExpansion = (section, onSelectCitation) => (
   </div>
 );
 
+function formatAuditStatusLabel(status) {
+  const s = String(status || 'NOT_RUN').toUpperCase();
+  if (s === 'PASSED') return 'COMPLETED';
+  if (s === 'NOT_RUN') return 'NOT RUN';
+  return s;
+}
+
+function tryParseJsonString(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!(trimmed.startsWith('{') && trimmed.endsWith('}')) && !(trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function humanizeKey(key) {
+  return String(key || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function renderStructuredFallback(data, onSelectCitation) {
+  if (!data || typeof data !== 'object') return null;
+  if (Array.isArray(data)) {
+    return (
+      <div className="space-y-2.5">
+        {data.map((item, idx) => (
+          <div key={idx} className="p-3 rounded-lg border border-gray-100 bg-gray-50/60 text-xs text-gray-700">
+            {item && typeof item === 'object' ? renderStructuredFallback(item, onSelectCitation) : (
+              <CitationText text={String(item)} onSelectCitation={onSelectCitation} />
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
+  const entries = Object.entries(data).filter(
+    ([k, v]) => v !== null && v !== undefined && v !== '' && !['type', 'citations'].includes(k)
+  );
+  if (entries.length === 0) return null;
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      {entries.map(([k, v]) => (
+        <div key={k} className="p-3 rounded-lg border border-gray-100 bg-white text-xs space-y-1">
+          <div className="text-[9px] font-black uppercase tracking-wider text-gray-400">
+            {humanizeKey(k)}
+          </div>
+          {Array.isArray(v) ? (
+            <ul className="list-disc pl-4 space-y-0.5 text-gray-700">
+              {v.map((el, i) => (
+                <li key={i}>
+                  {el && typeof el === 'object' ? (
+                    <span>{el.name || el.label || el.title || Object.values(el).filter((x) => typeof x === 'string' || typeof x === 'number').join(' · ')}</span>
+                  ) : (
+                    <CitationText text={String(el)} onSelectCitation={onSelectCitation} />
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : typeof v === 'object' ? (
+            <div className="text-gray-700 space-y-0.5">
+              {Object.entries(v).map(([sk, sv]) => (
+                <div key={sk}>
+                  <span className="font-semibold text-[#0b253a]">{humanizeKey(sk)}:</span>{' '}
+                  <span>{typeof sv === 'object' ? Object.values(sv || {}).join(', ') : String(sv)}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-gray-700 leading-relaxed">
+              <CitationText text={String(v)} onSelectCitation={onSelectCitation} />
+            </p>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const renderTextSection = (section, onSelectCitation) => {
   const bodyText = section.body || section.content || section.text || section.analysis || section.description;
   const bullets = section.bulletPoints || section.bullets || section.points || [];
+  const parsedBody = tryParseJsonString(bodyText);
 
   if (!bodyText && bullets.length === 0) {
     return (
@@ -1545,18 +1658,30 @@ const renderTextSection = (section, onSelectCitation) => {
 
   return (
     <div className="max-w-3xl animate-in space-y-4">
-      {bodyText && (
+      {parsedBody ? (
+        renderStructuredFallback(parsedBody, onSelectCitation)
+      ) : bodyText ? (
         <p className="text-sm text-gray-600 leading-relaxed">
           <CitationText text={bodyText} onSelectCitation={onSelectCitation} />
         </p>
-      )}
+      ) : null}
       {bullets.length > 0 && (
         <ul className="list-disc pl-6 space-y-2.5 text-sm text-gray-600 marker:text-[#c8a84b]">
-          {bullets.map((p, i) => (
-            <li key={i}>
-              <CitationText text={p} onSelectCitation={onSelectCitation} />
-            </li>
-          ))}
+          {bullets.map((p, i) => {
+            const parsedItem = tryParseJsonString(p);
+            if (parsedItem) {
+              return (
+                <li key={i} className="list-none -ml-6">
+                  {renderStructuredFallback(parsedItem, onSelectCitation)}
+                </li>
+              );
+            }
+            return (
+              <li key={i}>
+                <CitationText text={String(p)} onSelectCitation={onSelectCitation} />
+              </li>
+            );
+          })}
         </ul>
       )}
       <SectionCitationsBar citations={section.citations} onSelectCitation={onSelectCitation} />
@@ -1635,7 +1760,7 @@ function buildMarkdownExport(report, company, type, geography, reportId, persist
   if (report?.research_status || report?.audit_status || persistenceStatus || gate) {
     lines.push('## Research Verification & Status Summary');
     lines.push(`- **Research Status:** ${report?.research_status || 'N/A'}`);
-    lines.push(`- **Audit Status:** ${report?.audit_status || cred?.auditStatus || 'NOT_RUN'}`);
+    lines.push(`- **Audit Execution:** ${formatAuditStatusLabel(report?.audit_status || cred?.auditStatus || 'NOT_RUN')}`);
     lines.push(`- **Persistence Status:** ${persistenceStatus || report?.persistence_status || 'PENDING'}`);
     if (gate) {
       lines.push(`- **Publication Gate:** ${gate.decision}`);
@@ -2101,15 +2226,20 @@ export default function ReportView({
                   )}
                   {report?.audit_status && (
                     <span
+                      title={
+                        report.audit_status === 'PASSED'
+                          ? 'All verification batches finished running. See Gate badge for whether the report passed quality requirements.'
+                          : 'Audit execution status'
+                      }
                       className={`px-2 py-0.5 rounded-full border ${
                         report.audit_status === 'PASSED'
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          ? 'bg-sky-50 text-sky-800 border-sky-200'
                           : report.audit_status === 'PARTIAL'
                           ? 'bg-amber-50 text-amber-800 border-amber-200'
                           : 'bg-red-50 text-red-700 border-red-200'
                       }`}
                     >
-                      Audit: {report.audit_status}
+                      Audit: {formatAuditStatusLabel(report.audit_status)}
                     </span>
                   )}
                   {persistenceStatus && (
@@ -2279,7 +2409,7 @@ export default function ReportView({
                   </div>
                   <div className="p-2 rounded border border-gray-200 bg-gray-50">
                     <div className="uppercase font-bold text-gray-400">Audit Status</div>
-                    <div className="font-bold text-[#0b253a] mt-0.5">{report?.audit_status || report?.credibility?.auditStatus || 'NOT_RUN'}</div>
+                    <div className="font-bold text-[#0b253a] mt-0.5">{formatAuditStatusLabel(report?.audit_status || report?.credibility?.auditStatus || 'NOT_RUN')}</div>
                   </div>
                   <div className="p-2 rounded border border-gray-200 bg-gray-50">
                     <div className="uppercase font-bold text-gray-400">Save Status</div>

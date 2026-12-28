@@ -706,7 +706,7 @@ Return ONLY { "sections": [...] }.`;
       ? 'Claim verification audit did not run (no extractable claims or sources).'
       : auditStatus === 'PARTIAL'
       ? `Audit PARTIAL: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partial, ${stats.estimatedCount} est., ${stats.unverifiedCount} unverified (${stats.failedBatches}/${stats.totalBatches} batch(es) failed, extraction=${stats.extractionMode}, contradictionScan=${stats.contradictionScanStatus}).`
-      : `Audit PASSED: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported.`;
+      : `Audit COMPLETED (all batches ran): ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported. See Publication Gate for quality decision.`;
 
   const credibility = CredibilitySchema.parse({
     score: Math.round(rawScore),

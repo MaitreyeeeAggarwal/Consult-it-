@@ -324,7 +324,7 @@ export async function exportReportAsWord({ report, company, type, geography, rep
       <table style="width:100%;border-collapse:collapse;font-size:9pt;margin-bottom:10px;">
         <tr>
           <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Research Status</strong><br/>${escapeHtml(report?.research_status || 'N/A')}</td>
-          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Audit Status</strong><br/>${escapeHtml(report?.audit_status || cred?.auditStatus || 'NOT_RUN')}</td>
+          <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Audit Execution</strong><br/>${escapeHtml((report?.audit_status || cred?.auditStatus) === 'PASSED' ? 'COMPLETED' : (report?.audit_status || cred?.auditStatus || 'NOT_RUN'))}</td>
           <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Save Status</strong><br/>${escapeHtml(persistenceStatus || report?.persistence_status || 'PENDING')}</td>
           <td style="padding:8px;border:1px solid #d1d5db;background:#f9fafb;width:25%;"><strong>Publication Gate</strong><br/>${escapeHtml(gate?.decision || 'N/A')}</td>
         </tr>

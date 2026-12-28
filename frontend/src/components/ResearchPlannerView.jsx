@@ -1,5 +1,72 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { apiUrl } from '../config/api';
+
+const PLANNER_STAGES = [
+  { label: 'Classifying secondary evidence inventory', detail: 'Separating established, provisional, conflicting, and unknown claims.' },
+  { label: 'Generating testable hypotheses', detail: 'Turning evidence patterns and assumptions into neutral hypotheses.' },
+  { label: 'Scoring information gaps', detail: 'Ranking gaps by decision relevance, uncertainty, impact, and answerability.' },
+  { label: 'Saving Research Blueprint to Supabase', detail: 'Persisting durable project and blueprint version.' },
+];
+
+const GUIDE_STAGES = [
+  { label: 'Generating candidate interview questions', detail: 'Mapping questions to learning objectives and participant segments.' },
+  { label: 'Evaluating neutrality & specificity', detail: 'Filtering out leading, compound, and unanswerable questions.' },
+  { label: 'Assembling sequenced interview guide', detail: 'Ordering phases and calculating duration + follow-up buffers.' },
+  { label: 'Saving draft Interview Plan to Supabase', detail: 'Persisting editable draft version before approval.' },
+];
+
+function StageProgressCard({ title, stages, activeIndex, elapsedSeconds }) {
+  return (
+    <div className="bg-white border border-[#c8a84b]/40 rounded-2xl p-6 space-y-4 shadow-xs">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="inline-block w-3 h-3 rounded-full bg-[#c8a84b] animate-pulse" />
+          <h4 className="text-sm font-serif font-semibold text-[#0b253a]">{title}</h4>
+        </div>
+        <span className="text-[11px] font-mono text-gray-500">{elapsedSeconds}s elapsed</span>
+      </div>
+      <div className="space-y-2.5">
+        {stages.map((stage, idx) => {
+          const isDone = idx < activeIndex;
+          const isCurrent = idx === activeIndex;
+          return (
+            <div
+              key={stage.label}
+              className={`flex items-start gap-3 p-2.5 rounded-lg border text-xs transition-colors ${
+                isCurrent
+                  ? 'border-[#c8a84b]/50 bg-[#fdfaf3]'
+                  : isDone
+                  ? 'border-emerald-200 bg-emerald-50/40'
+                  : 'border-gray-100 bg-gray-50/40 opacity-60'
+              }`}
+            >
+              <span
+                className={`mt-0.5 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 ${
+                  isDone
+                    ? 'bg-emerald-600 text-white'
+                    : isCurrent
+                    ? 'bg-[#0b253a] text-[#c8a84b]'
+                    : 'bg-gray-200 text-gray-500'
+                }`}
+              >
+                {isDone ? '✓' : idx + 1}
+              </span>
+              <div>
+                <div className={`font-semibold ${isCurrent ? 'text-[#0b253a]' : isDone ? 'text-emerald-800' : 'text-gray-500'}`}>
+                  {stage.label}
+                </div>
+                <div className="text-[11px] text-gray-500">{stage.detail}</div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <p className="text-[11px] text-gray-400 italic">
+        Still working—this typically takes 15–45 seconds depending on LLM latency.
+      </p>
+    </div>
+  );
+}
 
 const PHASE_LABELS = {
   introduction: 'Introduction & Consent',
@@ -87,8 +154,28 @@ export default function ResearchPlannerView({
 
   const [planning, setPlanning] = useState(false);
   const [generatingGuide, setGeneratingGuide] = useState(false);
+  const [progressStage, setProgressStage] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [approving, setApproving] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!planning && !generatingGuide) {
+      setProgressStage(0);
+      setElapsedSeconds(0);
+      return;
+    }
+    const maxStage = (planning ? PLANNER_STAGES : GUIDE_STAGES).length - 1;
+    const timer = setInterval(() => {
+      setElapsedSeconds((s) => {
+        const next = s + 1;
+        // Advance stage smoothly every ~6s while awaiting backend response
+        setProgressStage(Math.min(maxStage, Math.floor(next / 6)));
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [planning, generatingGuide]);
 
   const [blueprint, setBlueprint] = useState(null);
   const [interviewPlan, setInterviewPlan] = useState(null);
@@ -455,7 +542,23 @@ export default function ResearchPlannerView({
 
         {/* Right: Blueprint & Interview Guide Workspace */}
         <div className="lg:col-span-8 space-y-5">
-          {!blueprint ? (
+          {planning && (
+            <StageProgressCard
+              title="Building Research Blueprint"
+              stages={PLANNER_STAGES}
+              activeIndex={progressStage}
+              elapsedSeconds={elapsedSeconds}
+            />
+          )}
+          {generatingGuide && (
+            <StageProgressCard
+              title="Designing & Evaluating Interview Guide"
+              stages={GUIDE_STAGES}
+              activeIndex={progressStage}
+              elapsedSeconds={elapsedSeconds}
+            />
+          )}
+          {!blueprint && !planning ? (
             <div className="bg-white border border-dashed border-gray-300 rounded-2xl p-12 text-center space-y-3">
               <span className="material-symbols-outlined text-4xl text-[#c8a84b]">psychology</span>
               <h3 className="text-xl font-serif text-[#0b253a]">Turn Secondary Research into Targeted Interviews</h3>
