@@ -192,10 +192,69 @@ class Semaphore {
 }
 
 const DEFAULT_MAX_CONCURRENCY = Number(process.env.LLM_MAX_CONCURRENCY) || 3;
+// NOTE: Both llmSemaphore and cooldown Maps are PROCESS-LOCAL.
+// This is fine for a single-instance pilot, but horizontal scaling across multiple
+// Render instances requires a distributed limiter (e.g. Redis) for global enforcement.
 const llmSemaphore = new Semaphore(DEFAULT_MAX_CONCURRENCY);
 
-const providerCooldowns = new Map(); // provider -> timestamp ms
+const providerCooldowns = new Map(); // provider/key -> timestamp ms
 const modelCooldowns = new Map(); // `${provider}:${model}` -> timestamp ms
+
+// Rolling in-process observability counters & recent trace buffer
+const routerMetrics = {
+  totalCalls: 0,
+  succeededCalls: 0,
+  failedCalls: 0,
+  fallbackEvents: 0,
+  malformedJsonCount: 0,
+  totalDurationMs: 0,
+  totalPromptTokens: 0,
+  totalCompletionTokens: 0,
+  totalEstimatedCostUsd: 0,
+};
+const recentTraces = []; // capped at 50 entries
+
+// Approximate USD per 1M tokens (0 for free-tier models; conservative estimates otherwise)
+const MODEL_PRICING_PER_1M = {
+  'gemini-flash-latest': { input: 0.1, output: 0.4 },
+  'gemini-flash-lite-latest': { input: 0.05, output: 0.2 },
+  'gemini-3.1-flash-lite-preview': { input: 0.05, output: 0.2 },
+  'gemini-3-flash-preview': { input: 0.1, output: 0.4 },
+};
+
+function estimateCostUsd(model = '', promptTokens = 0, completionTokens = 0) {
+  const m = String(model || '').toLowerCase();
+  if (m.includes(':free') || m === 'openrouter/free') return 0;
+  const pricingKey = Object.keys(MODEL_PRICING_PER_1M).find((k) => m.includes(k));
+  if (!pricingKey) return 0;
+  const p = MODEL_PRICING_PER_1M[pricingKey];
+  return Number((((promptTokens * p.input) + (completionTokens * p.output)) / 1_000_000).toFixed(6));
+}
+
+function recordTrace(trace) {
+  routerMetrics.totalCalls += 1;
+  routerMetrics.totalDurationMs += trace.durationMs || 0;
+  routerMetrics.fallbackEvents += trace.fallbackCount || 0;
+  if (trace.ok) {
+    routerMetrics.succeededCalls += 1;
+  } else {
+    routerMetrics.failedCalls += 1;
+    if (trace.errorKind === LLM_ERROR_KINDS.MALFORMED_JSON) {
+      routerMetrics.malformedJsonCount += 1;
+    }
+  }
+  routerMetrics.totalPromptTokens += trace.promptTokens || 0;
+  routerMetrics.totalCompletionTokens += trace.completionTokens || 0;
+  routerMetrics.totalEstimatedCostUsd = Number(
+    (routerMetrics.totalEstimatedCostUsd + (trace.estimatedCostUsd || 0)).toFixed(6)
+  );
+  recentTraces.push(trace);
+  if (recentTraces.length > 50) recentTraces.shift();
+}
+
+export function getRecentLLMTraces(limit = 20) {
+  return recentTraces.slice(-limit).reverse();
+}
 
 function isInCooldown(map, key) {
   const until = map.get(key) || 0;
@@ -244,12 +303,20 @@ export function getLLMHealthSnapshot() {
     if (until > now) activeModelCooldowns[k] = Math.ceil((until - now) / 1000);
   }
   return {
+    scope: 'process-local',
     maxConcurrency: llmSemaphore.maxConcurrent,
     activeRequests: llmSemaphore.active,
     queuedRequests: llmSemaphore.queue.length,
     openRouterKeysConfigured: getOpenRouterApiKeys().length,
     providerCooldownSeconds: activeProviderCooldowns,
     modelCooldownSeconds: activeModelCooldowns,
+    metrics: {
+      ...routerMetrics,
+      avgDurationMs:
+        routerMetrics.totalCalls > 0
+          ? Math.round(routerMetrics.totalDurationMs / routerMetrics.totalCalls)
+          : 0,
+    },
   };
 }
 
@@ -555,7 +622,22 @@ async function callOpenRouter(prompt, systemInstruction, { isJson, temperature, 
             }
 
             const data = isJson ? extractJSON(text) : text;
-            return { data, modelUsed: response.model || model, provider: 'openrouter', keyUsed: keyLabel };
+            const usage = response?.usage || {};
+            const promptTokens = Number(usage.prompt_tokens) || 0;
+            const completionTokens = Number(usage.completion_tokens) || 0;
+            const modelUsed = response.model || model;
+            return {
+              data,
+              modelUsed,
+              provider: 'openrouter',
+              keyUsed: keyLabel,
+              usage: {
+                promptTokens,
+                completionTokens,
+                totalTokens: Number(usage.total_tokens) || promptTokens + completionTokens,
+                estimatedCostUsd: estimateCostUsd(modelUsed, promptTokens, completionTokens),
+              },
+            };
           },
           { provider: 'openrouter', model, retries }
         );
@@ -659,7 +741,20 @@ async function callGemini(prompt, systemInstruction, { isJson, temperature, maxT
           }
 
           const data = isJson ? extractJSON(text) : text;
-          return { data, modelUsed: `google/${model}`, provider: 'gemini' };
+          const u = json?.usageMetadata || {};
+          const promptTokens = Number(u.promptTokenCount) || 0;
+          const completionTokens = Number(u.candidatesTokenCount) || 0;
+          return {
+            data,
+            modelUsed: `google/${model}`,
+            provider: 'gemini',
+            usage: {
+              promptTokens,
+              completionTokens,
+              totalTokens: Number(u.totalTokenCount) || promptTokens + completionTokens,
+              estimatedCostUsd: estimateCostUsd(model, promptTokens, completionTokens),
+            },
+          };
         },
         { provider: 'gemini', model, retries }
       );
@@ -699,15 +794,58 @@ async function callGemini(prompt, systemInstruction, { isJson, temperature, maxT
 export async function callUnifiedLLM(
   prompt,
   systemInstruction,
-  { isJson = false, temperature = 0.25, maxTokens = 6000, fast = false, retries = DEFAULT_RETRIES_PER_MODEL } = {}
+  {
+    isJson = false,
+    temperature = 0.25,
+    maxTokens = 6000,
+    fast = false,
+    retries = DEFAULT_RETRIES_PER_MODEL,
+    traceContext = null,
+    onTrace = null,
+  } = {}
 ) {
   return llmSemaphore.run(async () => {
+    const startMs = Date.now();
     const errors = [];
     const errorKinds = [];
+    let attempts = 0;
+
+    const finalizeTrace = (payload) => {
+      const trace = {
+        timestamp: new Date().toISOString(),
+        jobId: traceContext?.jobId || null,
+        stage: traceContext?.stage || null,
+        inputVersion: traceContext?.inputVersion || null,
+        durationMs: Date.now() - startMs,
+        fallbackCount: Math.max(0, attempts - 1),
+        ...payload,
+      };
+      recordTrace(trace);
+      if (typeof onTrace === 'function') {
+        try {
+          onTrace(trace);
+        } catch {
+          // Never fail LLM response due to trace sink error
+        }
+      }
+      return trace;
+    };
 
     if (getOpenRouterApiKeys().length > 0) {
+      attempts += 1;
       try {
-        return await callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+        const result = await callOpenRouter(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+        const trace = finalizeTrace({
+          ok: true,
+          provider: result.provider,
+          model: result.modelUsed,
+          promptTokens: result.usage?.promptTokens || 0,
+          completionTokens: result.usage?.completionTokens || 0,
+          totalTokens: result.usage?.totalTokens || 0,
+          estimatedCostUsd: result.usage?.estimatedCostUsd || 0,
+          errorKind: null,
+        });
+        return { ...result, trace };
       } catch (err) {
         const classified = classifyLLMError(err, { provider: 'openrouter' });
         errors.push(`OpenRouter[${classified.kind}]: ${classified.message}`);
@@ -720,8 +858,20 @@ export async function callUnifiedLLM(
       !process.env.GEMINI_API_KEY.includes('your_') &&
       !isInCooldown(providerCooldowns, 'gemini')
     ) {
+      attempts += 1;
       try {
-        return await callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+        const result = await callGemini(prompt, systemInstruction, { isJson, temperature, maxTokens, fast, retries });
+        const trace = finalizeTrace({
+          ok: true,
+          provider: result.provider,
+          model: result.modelUsed,
+          promptTokens: result.usage?.promptTokens || 0,
+          completionTokens: result.usage?.completionTokens || 0,
+          totalTokens: result.usage?.totalTokens || 0,
+          estimatedCostUsd: result.usage?.estimatedCostUsd || 0,
+          errorKind: null,
+        });
+        return { ...result, trace };
       } catch (err) {
         const classified = classifyLLMError(err, { provider: 'gemini' });
         errors.push(`Gemini[${classified.kind}]: ${classified.message}`);
@@ -740,6 +890,17 @@ export async function callUnifiedLLM(
       : errors.length === 0
       ? LLM_ERROR_KINDS.NOT_CONFIGURED
       : LLM_ERROR_KINDS.UNKNOWN;
+
+    finalizeTrace({
+      ok: false,
+      provider: 'router',
+      model: 'none',
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      errorKind: primaryKind,
+    });
 
     throw new LLMError(
       `All AI providers failed (${errors.join(' | ') || 'No API keys configured or all providers in cooldown'})`,
