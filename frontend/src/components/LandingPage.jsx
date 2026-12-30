@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 
 const CAPABILITIES = [
   {
@@ -59,7 +59,34 @@ const WORKFLOW_STEPS = [
   },
 ]
 
-export default function LandingPage({ onGenerateReport, onViewHistory, onViewSample }) {
+export default function LandingPage({
+  onGenerateReport,
+  onViewHistory,
+  onViewSample,
+  user = null,
+  onSignIn,
+  onSignOut,
+}) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuRef = useRef(null)
+
+  useEffect(() => {
+    const handleOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    return () => document.removeEventListener('mousedown', handleOutside)
+  }, [])
+
+  const initials = (() => {
+    const raw = user?.user_metadata?.full_name || user?.email || ''
+    if (!raw) return 'U'
+    const parts = raw.split(/[\s@._-]+/).filter(Boolean)
+    return (parts[0]?.[0] || 'U').toUpperCase() + (parts[1]?.[0] || '').toUpperCase()
+  })()
+
   return (
     <>
       <div className="container">
@@ -77,7 +104,69 @@ export default function LandingPage({ onGenerateReport, onViewHistory, onViewSam
               Research Workspace
             </a>
           </div>
-          <button className="nav-btn" onClick={onViewHistory}>Saved Research</button>
+          <div className="flex items-center gap-3">
+            <button className="nav-btn" onClick={onViewHistory}>Saved Research</button>
+            {user ? (
+              <div className="relative" ref={menuRef}>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  aria-label="Account profile"
+                  title={user.email || 'Account'}
+                  className="w-9 h-9 rounded-full bg-[#0b253a] text-[#c8a84b] border border-[#c8a84b]/50 text-xs font-bold flex items-center justify-center hover:bg-[#173b59] transition-colors cursor-pointer"
+                >
+                  {initials}
+                </button>
+                {menuOpen && (
+                  <div className="absolute right-0 mt-2 w-56 rounded-xl bg-white border border-gray-200 shadow-lg py-2 z-50 text-left">
+                    <div className="px-3.5 py-2 border-b border-gray-100">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-gray-400">Signed in as</div>
+                      <div className="text-xs font-semibold text-[#0b253a] truncate mt-0.5">{user.email}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        onGenerateReport()
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-gray-700 hover:bg-[#fbfaf8] hover:text-[#0b253a]"
+                    >
+                      Research Workspace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        onViewHistory()
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-gray-700 hover:bg-[#fbfaf8] hover:text-[#0b253a]"
+                    >
+                      Saved Research
+                    </button>
+                    <div className="my-1 border-t border-gray-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false)
+                        onSignOut?.()
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs font-semibold text-red-700 hover:bg-red-50"
+                    >
+                      Sign Out
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={onSignIn}
+                className="px-4 py-2 rounded-lg bg-[#0b253a] text-white text-xs font-semibold hover:bg-[#173b59] transition-colors cursor-pointer"
+              >
+                Log in
+              </button>
+            )}
+          </div>
         </nav>
       </div>
 

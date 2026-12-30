@@ -230,7 +230,18 @@ export const saveReport = async (req, res) => {
       });
     }
 
-    const { user_id, company, report, report_type, geography, depth } = req.body;
+    // Derive owner identity strictly from verified Supabase Auth token — never from req.body!
+    const verifiedUserId = req.user?.id;
+    if (!verifiedUserId) {
+      return res.status(401).json({
+        persistence_status: 'FAILED',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+        error: 'Authentication required to save a report.',
+      });
+    }
+
+    const { company, report, report_type, geography, depth } = req.body;
 
     // Store geography, depth & persisted status inside content JSONB for schema compatibility
     const enrichedContent =
@@ -252,7 +263,7 @@ export const saveReport = async (req, res) => {
     const { data, error } = await withTransientRetry(async () => {
       const result = await supabase
         .from('reports')
-        .insert([{ user_id, company, content: enrichedContent, report_type }])
+        .insert([{ user_id: verifiedUserId, company, content: enrichedContent, report_type }])
         .select();
       if (result.error) throw result.error;
       return result;
@@ -290,14 +301,24 @@ export const getReports = async (req, res) => {
       });
     }
 
-    const { user_id } = req.query;
+    // Derive owner identity strictly from verified Supabase Auth token — never from req.query!
+    const verifiedUserId = req.user?.id;
+    if (!verifiedUserId) {
+      return res.status(401).json({
+        persistence_status: 'FAILED',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+        error: 'Authentication required to fetch reports.',
+        data: [],
+      });
+    }
 
     const { data } = await withTransientRetry(async () => {
-      let query = supabase.from('reports').select('*').order('created_at', { ascending: false });
-      if (user_id) {
-        query = query.eq('user_id', user_id);
-      }
-      const result = await query;
+      const result = await supabase
+        .from('reports')
+        .select('*')
+        .eq('user_id', verifiedUserId)
+        .order('created_at', { ascending: false });
       if (result.error) throw result.error;
       return result;
     });

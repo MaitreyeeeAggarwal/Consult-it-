@@ -2041,26 +2041,6 @@ export default function ReportView({
       <div className="report-top-nav no-print">
         <div style={{ display: 'flex', gap: '32px', alignItems: 'center', overflow: 'hidden' }}>
           <div className="nav-logo" onClick={onHome} style={{ cursor: 'pointer', flexShrink: 0 }}>ConsultIt.</div>
-          <nav className="hidden md:flex gap-6 text-[11px] font-semibold text-gray-400 uppercase tracking-wider overflow-hidden">
-            {sections.slice(0, 4).map((s, i) => {
-              const fullTitle = s.title || '';
-              const displayTitle = fullTitle.length > 26 ? `${fullTitle.substring(0, 23)}...` : fullTitle;
-              return (
-                <span
-                  key={i}
-                  title={fullTitle}
-                  className="truncate cursor-pointer pb-1 transition-colors"
-                  style={{
-                    color: i === activeIdx ? GOLD : 'inherit',
-                    borderBottom: i === activeIdx ? `2px solid ${GOLD}` : 'none',
-                  }}
-                  onClick={() => setActiveIdx(i)}
-                >
-                  {displayTitle}
-                </span>
-              );
-            })}
-          </nav>
         </div>
         <div className="nav-actions items-center relative">
           {onPlanInterviews && (

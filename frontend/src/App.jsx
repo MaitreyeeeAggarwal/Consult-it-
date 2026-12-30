@@ -1,5 +1,6 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import LandingPage from './components/LandingPage'
+import AuthView from './components/AuthView'
 import ReportForm from './components/ReportForm'
 import ReportLoading from './components/ReportLoading'
 import ReportView from './components/ReportView'
@@ -7,6 +8,7 @@ import ReportHistory from './components/ReportHistory'
 import ResearchPlannerView from './components/ResearchPlannerView'
 import { SAMPLE_REPORT_PAYLOAD } from './data/sampleReport'
 import { apiUrl } from './config/api'
+import { supabase, isSupabaseAuthConfigured, authFetch } from './config/supabase'
 
 const CACHE_KEY = 'consultit_reports_cache'
 
@@ -23,7 +25,31 @@ function saveToLocalCache(entry) {
 }
 
 function App() {
-  const [step, setStep] = useState('landing') // landing, form, loading, result, error, history
+  const [step, setStep] = useState('landing') // landing, auth, form, loading, result, error, history, planner
+  const [session, setSession] = useState(null)
+  const [pendingStep, setPendingStep] = useState('form')
+
+  useEffect(() => {
+    if (!isSupabaseAuthConfigured || !supabase) return undefined
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data?.session || null)
+    })
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession || null)
+    })
+    return () => {
+      listener?.subscription?.unsubscribe()
+    }
+  }, [])
+
+  const navigateProtected = (targetStep) => {
+    if (isSupabaseAuthConfigured && !session) {
+      setPendingStep(targetStep)
+      setStep('auth')
+      return
+    }
+    setStep(targetStep)
+  }
   const [formData, setFormData] = useState({
     company: '',
     type: 'Entire Report',
@@ -61,11 +87,10 @@ function App() {
     setPersistenceStatus('PENDING')
     setPersistenceError(null)
     try {
-      const saveRes = await fetch(apiUrl('/api/reports/save'), {
+      const saveRes = await authFetch(apiUrl('/api/reports/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          user_id: guestId,
           company: payload.company || fallbackForm.company,
           report: payload.report,
           report_type: payload.type || fallbackForm.type,
@@ -211,11 +236,30 @@ function App() {
     <>
       {step === 'landing' && (
         <LandingPage
-          onGenerateReport={() => setStep('form')}
-          onViewHistory={() => setStep('history')}
+          user={session?.user || null}
+          onSignIn={() => {
+            setPendingStep('landing')
+            setStep('auth')
+          }}
+          onSignOut={async () => {
+            if (supabase) await supabase.auth.signOut()
+            setSession(null)
+            setStep('landing')
+          }}
+          onGenerateReport={() => navigateProtected('form')}
+          onViewHistory={() => navigateProtected('history')}
           onViewSample={() => {
             setReportData(SAMPLE_REPORT_PAYLOAD)
             setStep('result')
+          }}
+        />
+      )}
+      {step === 'auth' && (
+        <AuthView
+          onBack={() => setStep('landing')}
+          onAuthenticated={(nextSession) => {
+            setSession(nextSession)
+            setStep(pendingStep || 'form')
           }}
         />
       )}

@@ -8,7 +8,9 @@ import researchPlannerRoutes from './routes/researchPlannerRoutes.js';
 import interviewRoutes from './routes/interviewRoutes.js';
 import campaignRoutes from './routes/campaignRoutes.js';
 import voiceRoutes from './routes/voiceRoutes.js';
+import jobRoutes from './routes/jobRoutes.js';
 import { attachVoiceWebSocketServer } from './services/voice/voiceWebSocket.js';
+import { researchJobWorker } from './services/researchJobWorker.js';
 
 // Load environment variables — override:true ensures new .env values are always picked up on reload
 dotenv.config({ override: true });
@@ -26,6 +28,7 @@ app.use('/api', researchPlannerRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', campaignRoutes);
 app.use('/api', voiceRoutes);
+app.use('/api', jobRoutes);
 
 // Basic health check route
 app.get('/', (req, res) => {
@@ -55,4 +58,5 @@ attachVoiceWebSocketServer(server);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on 0.0.0.0:${PORT} (HTTP + ConversationRelay WS at /api/voice/ws)`);
+  void researchJobWorker.recoverStaleJobs();
 });
