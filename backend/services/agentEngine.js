@@ -22,7 +22,12 @@ import { validateFinancialCalculations, validateMarketSizingPlausibility } from 
 import { buildValidatedCharts, lockValidatedChartsIntoSections } from './chartBuilder.js';
 import { generateStrategicOptionsExhibit } from './strategicDecisionService.js';
 import { discoverCompetitors } from './competitorDiscoveryService.js';
-import { validateCrossExhibitConsistency, sanitizeZeroCounterPlaceholders } from './crossExhibitValidator.js';
+import {
+  validateCrossExhibitConsistency,
+  sanitizeZeroCounterPlaceholders,
+  buildCanonicalCompetitors,
+  formatCanonicalCompetitorsBlock,
+} from './crossExhibitValidator.js';
 
 /**
  * Deduplicates retrieved citations and assigns 1-based citation IDs,
@@ -350,21 +355,15 @@ Pricing Summary: ${entityProfile.pricingSummary}
 Value Proposition: ${entityProfile.valueProposition}
 ${siteData ? `\nCrawled Site Excerpt:\n${siteData.text.slice(0, 2600)}` : ''}`;
 
-  const benchmarkNote =
-    discoverySummary?.industryBenchmarks?.length > 0
-      ? `\n\n=== INDUSTRY BENCHMARKS (NOT DIRECT COMPETITORS — DO NOT LIST AS DIRECT PEERS) ===\n` +
-      discoverySummary.industryBenchmarks
-        .map((b) => `- ${b.name} (${b.domain || 'no domain'}): ${b.reasoning}`)
-        .join('\n')
-      : '';
-
-  const competitorDossierBlock =
-    (competitorDossiers.length > 0
-      ? `=== PER-COMPETITOR DEEP-DIVE DOSSIERS (${competitorDossiers.length}) ===\n` +
-      competitorDossiers
-        .map((cd) => `--- COMPETITOR: ${cd.name} (${cd.website || 'no site'}) ---\n${cd.brief}`)
-        .join('\n\n')
-      : '=== PER-COMPETITOR DOSSIERS ===\nNo specific direct competitors retrieved.') + benchmarkNote;
+  // Single canonical competitor dataset shared by BOTH competitor_table (batchBPrompt)
+  // and competitor_deep_dives (batchCompDeepDivePrompt).
+  const canonicalCompetitors = buildCanonicalCompetitors({
+    competitorTargets,
+    competitorDossiers,
+    discoverySummary,
+    company,
+  });
+  const competitorDossierBlock = formatCanonicalCompetitorsBlock(canonicalCompetitors);
 
   const secContextBlock = secData
     ? `=== VERIFIED U.S. SEC EDGAR 10-K GAAP DATA (${secData.entityName} | ${secData.ticker}) ===
@@ -566,17 +565,21 @@ Return ONLY { "sections": [...] }.`;
     const batchBPrompt = entityProfile.isPrivateOrSmall
       ? `${sharedContext}
 
+${competitorDossierBlock}
+
 Generate EXACTLY 3 sections in { "sections": [...] }:
 1. bar_chart (Demand/growth trend or competitor pricing comparison)
-2. positioning_matrix (2x2 Competitive Landscape plotting ${company} vs all competitors)
-3. competitor_table (Side-by-side Harvey Ball comparison matrix across ${company} and all competitors)
+2. positioning_matrix (2x2 Competitive Landscape plotting ${company} vs entries from the CANONICAL COMPETITOR DATASET only)
+3. competitor_table (Comparison matrix using ONLY the CANONICAL COMPETITOR DATASET ids, names, and exact classifications — never promote an Industry Benchmark to Direct Competitor)
 Return ONLY { "sections": [...] }.`
       : `${sharedContext}
 
+${competitorDossierBlock}
+
 BATCH 2 OF 2 — Generate EXACTLY 5 sections in { "sections": [...] }:
 1. positioning_matrix (2x2 competitive landscape)
-2. competitor_table (Harvey Ball matrix + 7 Powers moat)
-3. competitor_deep_dives (Detailed breakdown of key competitors: pricing, positioning, SWOT & comparison vs ${company})
+2. competitor_table (Comparison matrix using ONLY the CANONICAL COMPETITOR DATASET ids, names, and exact classifications)
+3. competitor_deep_dives (Detailed breakdown of EACH entry in the CANONICAL COMPETITOR DATASET — preserve classification; write Not Disclosed where enrichment is missing)
 4. scenario_table (Sequoia Bull / Base / Bear sensitivity)
 5. opportunities_risks (Asymmetric upside & Pre-Mortem risks)
 Return ONLY { "sections": [...] }.`;
@@ -594,7 +597,8 @@ ${competitorDossierBlock}
 === VERIFIED CITATION REGISTRY ===
 ${citationsIndexText}
 
-Generate EXACTLY 1 section of type "competitor_deep_dives" in { "sections": [...] } analyzing EACH of the ${competitorDossiers.length} competitors (${competitorDossiers.map((c) => c.name).join(', ')}) concisely (1-2 crisp sentences per field) plus SWOT, comparisonVsUs, and takeawayForUs for ${company}.
+Generate EXACTLY 1 section of type "competitor_deep_dives" in { "sections": [...] } covering EACH of the ${canonicalCompetitors.length} entries in the CANONICAL COMPETITOR DATASET (${canonicalCompetitors.map((c) => `${c.id}: ${c.name} [${c.classification}]`).join(', ') || 'None'}).
+Preserve each entry's exact classification. For any entry with Enrichment: missing, mark profile attributes as "Not Disclosed / Insufficient Evidence" — never fabricate. If 0 entries exist, return competitors: [] and state that no direct competitors were confirmed.
 Return ONLY { "sections": [...] }.`;
 
       const batchContentGtmPrompt = `${companyProfileBlock}
@@ -807,6 +811,7 @@ Return ONLY { "sections": [...] }.`;
   const crossExhibitValidation = validateCrossExhibitConsistency({
     sections,
     marketSizingPlausibility,
+    canonicalCompetitors,
   });
   for (const issue of crossExhibitValidation.issues || []) {
     researchWarnings.push(`[Cross-Exhibit ${issue.code}] ${issue.message}`);
@@ -861,6 +866,7 @@ Return ONLY { "sections": [...] }.`;
     calculationModels: calculated.calculationModels,
     financialValidation,
     marketSizingPlausibility,
+    canonicalCompetitors: canonicalCompetitors.map(({ brief, ...rest }) => rest),
     crossExhibitValidation,
     credibility,
   };

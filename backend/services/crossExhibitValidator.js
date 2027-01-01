@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 /**
  * Deterministic Cross-Exhibit Consistency Validator.
  * Runs right before runPublicationGate() to catch contradictions across exhibits
@@ -74,7 +76,131 @@ export function validateArrArithmeticInText(text = '') {
   };
 }
 
-export function validateCrossExhibitConsistency({ sections = [], marketSizingPlausibility = null } = {}) {
+function normalizeCompetitorName(name = '') {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/\b(inc|ltd|llc|corp|corporation|pvt|limited|co|company|group|global services|services)\b/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Builds the single authoritative canonicalCompetitors array shared by
+ * competitor_table (batchBPrompt) and competitor_deep_dives (batchCompDeepDivePrompt).
+ *
+ * Rules:
+ *  - Preserves exact classification: direct_competitor | indirect_competitor | industry_benchmark
+ *  - Never forces a minimum number of direct competitors
+ *  - Missing enrichment stays explicitly marked enrichmentStatus: 'missing' with brief: ''
+ *    (NEVER fabricates profile information)
+ */
+export function buildCanonicalCompetitors({
+  competitorTargets = [],
+  competitorDossiers = [],
+  discoverySummary = null,
+  company = '',
+} = {}) {
+  const selfNorm = normalizeCompetitorName(company);
+  const dossierByNorm = new Map();
+  for (const d of competitorDossiers || []) {
+    if (!d?.name) continue;
+    dossierByNorm.set(normalizeCompetitorName(d.name), d);
+  }
+
+  const makeDeterministicCompetitorId = (normName) =>
+    `comp_${crypto.createHash('sha256').update(normName).digest('hex').slice(0, 8)}`;
+
+  const seen = new Set();
+  const canonical = [];
+
+  const pushEntry = ({ name, website = '', classification = 'indirect_competitor', reasoning = '', dossier = null }) => {
+    const cleanName = String(name || '').trim();
+    const norm = normalizeCompetitorName(cleanName);
+    if (!cleanName || !norm || norm === selfNorm || seen.has(norm)) return;
+    seen.add(norm);
+
+    const brief = String(dossier?.brief || '').trim();
+    const enrichmentStatus = brief.length > 0 ? 'complete' : 'missing';
+
+    canonical.push({
+      id: makeDeterministicCompetitorId(norm),
+      name: cleanName,
+      website: String(dossier?.website || website || '').trim(),
+      classification: ['direct_competitor', 'indirect_competitor', 'industry_benchmark'].includes(classification)
+        ? classification
+        : 'indirect_competitor',
+      reasoning: String(reasoning || '').trim(),
+      brief,
+      enrichmentStatus,
+      analysisAvailability:
+        enrichmentStatus === 'complete' ? 'available' : 'unavailable_insufficient_evidence',
+      citations: Array.isArray(dossier?.citations) ? dossier.citations : [],
+    });
+  };
+
+  for (const ct of competitorTargets || []) {
+    const norm = normalizeCompetitorName(ct?.name);
+    pushEntry({
+      name: ct?.name,
+      website: ct?.website || '',
+      classification: ct?.classification || 'direct_competitor',
+      reasoning: ct?.reasoning || '',
+      dossier: dossierByNorm.get(norm) || null,
+    });
+  }
+
+  for (const bench of discoverySummary?.industryBenchmarks || []) {
+    const norm = normalizeCompetitorName(bench?.name);
+    pushEntry({
+      name: bench?.name,
+      website: bench?.url || bench?.domain || '',
+      classification: 'industry_benchmark',
+      reasoning: bench?.reasoning || 'Larger/global benchmark reference — NOT a direct competitor.',
+      dossier: dossierByNorm.get(norm) || null,
+    });
+  }
+
+  return canonical;
+}
+
+export function formatCanonicalCompetitorsBlock(canonicalCompetitors = []) {
+  const list = Array.isArray(canonicalCompetitors) ? canonicalCompetitors : [];
+  if (list.length === 0) {
+    return '=== CANONICAL COMPETITOR DATASET (0 confirmed entries) ===\nNo confirmed direct or indirect competitors were retrieved. Explicitly state that no direct competitors were confirmed; do NOT invent competitors.';
+  }
+
+  const labelFor = (cls) =>
+    cls === 'direct_competitor'
+      ? 'Direct Competitor'
+      : cls === 'industry_benchmark'
+      ? 'Industry Benchmark (NOT a direct competitor)'
+      : 'Indirect Competitor';
+
+  const directCount = list.filter((c) => c.classification === 'direct_competitor').length;
+  const header = `=== CANONICAL COMPETITOR DATASET (${list.length} total; ${directCount} direct) ===
+IMPORTANT: Use ONLY the entries below in BOTH competitor_table and competitor_deep_dives.
+Preserve each entry's exact id, name, and classification. Never promote an Industry Benchmark to Direct Competitor.
+Where Enrichment is "missing", write "Not Disclosed / Insufficient Evidence" — never fabricate pricing, feedback, or profile details.\n`;
+
+  const body = list
+    .map((c) => {
+      const evidenceLine =
+        c.enrichmentStatus === 'complete'
+          ? c.brief
+          : 'Enrichment Status: missing — unavailable for detailed analysis (insufficient retrieved evidence; do NOT fabricate profile details).';
+      return `--- [${c.id}] ${c.name} | Classification: ${labelFor(c.classification)} | Website: ${c.website || 'Not Disclosed'} | Enrichment: ${c.enrichmentStatus} ---
+${c.reasoning ? `Discovery Basis: ${c.reasoning}\n` : ''}${evidenceLine}`;
+    })
+    .join('\n\n');
+
+  return `${header}\n${body}`;
+}
+
+export function validateCrossExhibitConsistency({
+  sections = [],
+  marketSizingPlausibility = null,
+  canonicalCompetitors = [],
+} = {}) {
   const issues = [];
   const list = Array.isArray(sections) ? sections : [];
 
@@ -137,11 +263,12 @@ export function validateCrossExhibitConsistency({ sections = [], marketSizingPla
     }
   }
 
-  // 4. Competitor Table vs Competitor Deep Dives consistency
+  // 4. Competitor Table vs Competitor Deep Dives vs canonicalCompetitors consistency
   const tablePlayers = (compTable?.rows || [])
     .map((r) => (Array.isArray(r) ? r[0] : ''))
     .filter(Boolean);
-  const deepCount = (compDeep?.competitors || []).length;
+  const deepList = Array.isArray(compDeep?.competitors) ? compDeep.competitors : [];
+  const deepCount = deepList.length;
   if (compTable && compDeep && tablePlayers.length >= 2 && deepCount === 0) {
     issues.push({
       code: 'COMPETITOR_EXHIBIT_MISMATCH',
@@ -149,6 +276,42 @@ export function validateCrossExhibitConsistency({ sections = [], marketSizingPla
       exhibits: ['competitor_table', 'competitor_deep_dives'],
       message: `Competitor Table lists ${tablePlayers.length} players, but Competitor Deep Dives is empty ("${compDeep.title || 'Untitled'}").`,
     });
+  }
+
+  // Verify identities & classifications against canonicalCompetitors when provided
+  if (Array.isArray(canonicalCompetitors) && canonicalCompetitors.length > 0) {
+    const deepNorms = new Set(deepList.map((c) => normalizeCompetitorName(c?.name)));
+    const tableClassColIdx = (compTable?.columns || []).findIndex((col) =>
+      /classif/i.test(String(col || ''))
+    );
+
+    for (const row of compTable?.rows || []) {
+      if (!Array.isArray(row) || !row[0]) continue;
+      const rowNorm = normalizeCompetitorName(row[0]);
+      const canon = canonicalCompetitors.find((c) => normalizeCompetitorName(c.name) === rowNorm);
+      if (!canon) continue;
+
+      if (tableClassColIdx !== -1) {
+        const tableClass = String(row[tableClassColIdx] || '').toLowerCase();
+        if (canon.classification === 'industry_benchmark' && /\bdirect\b/i.test(tableClass) && !/not\s+direct|indirect/i.test(tableClass)) {
+          issues.push({
+            code: 'BENCHMARK_MISCLASSIFIED_AS_DIRECT',
+            severity: 'high',
+            exhibits: ['competitor_table'],
+            message: `Industry Benchmark "${canon.name}" (${canon.id}) is misclassified as a Direct Competitor in Competitor Table.`,
+          });
+        }
+      }
+
+      if (canon.classification === 'direct_competitor' && compDeep && !deepNorms.has(rowNorm)) {
+        issues.push({
+          code: 'COMPETITOR_MISSING_FROM_DEEP_DIVE',
+          severity: 'high',
+          exhibits: ['competitor_table', 'competitor_deep_dives'],
+          message: `Direct competitor "${canon.name}" (${canon.id}) appears in Competitor Table but is missing from Competitor Deep Dives.`,
+        });
+      }
+    }
   }
 
   // 5. Strategic Options canonical recommendation consistency
