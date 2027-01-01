@@ -559,14 +559,16 @@ export default function ResearchPlannerView({
               elapsedSeconds={elapsedSeconds}
             />
           )}
-          {!blueprint && !planning ? (
-            <div className="bg-white border border-dashed border-gray-300 rounded-2xl p-12 text-center space-y-3">
-              <span className="material-symbols-outlined text-4xl text-[#c8a84b]">psychology</span>
-              <h3 className="text-xl font-serif text-[#0b253a]">Turn Secondary Research into Targeted Interviews</h3>
-              <p className="text-xs text-gray-500 max-w-md mx-auto leading-relaxed">
-                Generate a Research Blueprint first to separate what is already known from testable hypotheses and scored information gaps. Then design, evaluate, edit, and freeze your approved interview plan.
-              </p>
-            </div>
+          {!blueprint ? (
+            !planning && (
+              <div className="bg-white border border-dashed border-gray-300 rounded-2xl p-12 text-center space-y-3">
+                <span className="material-symbols-outlined text-4xl text-[#c8a84b]">psychology</span>
+                <h3 className="text-xl font-serif text-[#0b253a]">Turn Secondary Research into Targeted Interviews</h3>
+                <p className="text-xs text-gray-500 max-w-md mx-auto leading-relaxed">
+                  Generate a Research Blueprint first to separate what is already known from testable hypotheses and scored information gaps. Then design, evaluate, edit, and freeze your approved interview plan.
+                </p>
+              </div>
+            )
           ) : (
             <div className="space-y-5">
               {/* Tabs */}
