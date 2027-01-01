@@ -552,6 +552,8 @@ const StrategicDecisionSchema = z.object({
   decisionTitle: z.string(),
   opportunitySummary: z.string().optional().default(''),
   recommendedOptionName: z.string().optional().default(''),
+  consistencyStatus: z.enum(['valid', 'invalid']).optional().default('valid'),
+  consistencyIssues: z.array(z.string()).optional().default([]),
   recommendationRationale: z.string().optional().default(''),
   supportingAssumptions: z.array(z.string()).optional().default([]),
   reversalTriggers: z.array(z.string()).optional().default([]),

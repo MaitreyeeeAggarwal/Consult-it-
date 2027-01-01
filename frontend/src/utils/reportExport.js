@@ -471,10 +471,11 @@ export function exportReportAsPdf({ company, type, reportId = '' } = {}) {
   const cleanTitle = buildExportFileName(company, type);
   document.title = reportId ? `${cleanTitle} (${reportId})` : cleanTitle;
 
-  // Strip sensitive URL fragments (e.g. #access_token=...) before printing so tokens never leak into PDF footers
-  if (typeof window !== 'undefined' && window.location?.hash) {
+  // Strip sensitive URL query params & fragments (e.g. ?error_code=bad_oauth_state, #access_token=...)
+  // before printing so OAuth parameters or tokens never leak into PDF headers/footers.
+  if (typeof window !== 'undefined' && (window.location?.hash || window.location?.search)) {
     try {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      window.history.replaceState(null, '', window.location.pathname);
     } catch {
       // ignore if restricted
     }

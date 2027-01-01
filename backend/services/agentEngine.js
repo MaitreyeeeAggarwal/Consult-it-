@@ -22,6 +22,7 @@ import { validateFinancialCalculations, validateMarketSizingPlausibility } from 
 import { buildValidatedCharts, lockValidatedChartsIntoSections } from './chartBuilder.js';
 import { generateStrategicOptionsExhibit } from './strategicDecisionService.js';
 import { discoverCompetitors } from './competitorDiscoveryService.js';
+import { validateCrossExhibitConsistency, sanitizeZeroCounterPlaceholders } from './crossExhibitValidator.js';
 
 /**
  * Deduplicates retrieved citations and assigns 1-based citation IDs,
@@ -37,8 +38,8 @@ function buildCitationRegistry(rawCitations) {
     const passages = Array.isArray(c.evidencePassages) && c.evidencePassages.length > 0
       ? c.evidencePassages
       : c.snippet
-      ? [c.snippet]
-      : [];
+        ? [c.snippet]
+        : [];
 
     if (seen.has(key)) {
       const existing = seen.get(key);
@@ -180,33 +181,33 @@ export const orchestrateAgents = async (
   const categoryQueries =
     normalizedDepth === 'quick'
       ? [
-          {
-            key: 'Industry Market & Demand',
-            query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size CAGR demand trends ${geography}`,
-          },
-          {
-            key: 'Customer Pain Points & GTM',
-            query: `${entityProfile.subVertical} target audience customer pain points pricing marketing channels ${geography}`,
-          },
-        ]
+        {
+          key: 'Industry Market & Demand',
+          query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size CAGR demand trends ${geography}`,
+        },
+        {
+          key: 'Customer Pain Points & GTM',
+          query: `${entityProfile.subVertical} target audience customer pain points pricing marketing channels ${geography}`,
+        },
+      ]
       : [
-          {
-            key: 'Industry Overview, Trends & Sizing',
-            query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size TAM CAGR growth drivers ${geography}`,
-          },
-          {
-            key: 'Target Audience & Buyer Pain Points',
-            query: `${entityProfile.subVertical} customer pain points buyer personas willingness to pay friction ${geography}`,
-          },
-          {
-            key: 'Competitor Discovery & Market Positioning',
-            query: `top ${entityProfile.subVertical} startups companies competitors pricing in ${geography}`,
-          },
-          {
-            key: 'Content, Influencers & Local GTM Channels',
-            query: `${entityProfile.subVertical} marketing strategy influencers acquisition retention channels ${geography}`,
-          },
-        ];
+        {
+          key: 'Industry Overview, Trends & Sizing',
+          query: `${entityProfile.industryCategory} ${entityProfile.subVertical} market size TAM CAGR growth drivers ${geography}`,
+        },
+        {
+          key: 'Target Audience & Buyer Pain Points',
+          query: `${entityProfile.subVertical} customer pain points buyer personas willingness to pay friction ${geography}`,
+        },
+        {
+          key: 'Competitor Discovery & Market Positioning',
+          query: `top ${entityProfile.subVertical} startups companies competitors pricing in ${geography}`,
+        },
+        {
+          key: 'Content, Influencers & Local GTM Channels',
+          query: `${entityProfile.subVertical} marketing strategy influencers acquisition retention channels ${geography}`,
+        },
+      ];
 
   emit(
     'retrieval',
@@ -352,17 +353,17 @@ ${siteData ? `\nCrawled Site Excerpt:\n${siteData.text.slice(0, 2600)}` : ''}`;
   const benchmarkNote =
     discoverySummary?.industryBenchmarks?.length > 0
       ? `\n\n=== INDUSTRY BENCHMARKS (NOT DIRECT COMPETITORS — DO NOT LIST AS DIRECT PEERS) ===\n` +
-        discoverySummary.industryBenchmarks
-          .map((b) => `- ${b.name} (${b.domain || 'no domain'}): ${b.reasoning}`)
-          .join('\n')
+      discoverySummary.industryBenchmarks
+        .map((b) => `- ${b.name} (${b.domain || 'no domain'}): ${b.reasoning}`)
+        .join('\n')
       : '';
 
   const competitorDossierBlock =
     (competitorDossiers.length > 0
       ? `=== PER-COMPETITOR DEEP-DIVE DOSSIERS (${competitorDossiers.length}) ===\n` +
-        competitorDossiers
-          .map((cd) => `--- COMPETITOR: ${cd.name} (${cd.website || 'no site'}) ---\n${cd.brief}`)
-          .join('\n\n')
+      competitorDossiers
+        .map((cd) => `--- COMPETITOR: ${cd.name} (${cd.website || 'no site'}) ---\n${cd.brief}`)
+        .join('\n\n')
       : '=== PER-COMPETITOR DOSSIERS ===\nNo specific direct competitors retrieved.') + benchmarkNote;
 
   const secContextBlock = secData
@@ -663,6 +664,19 @@ Return ONLY { "sections": [...] }.`;
   // Lock validated deterministic chart datasets into sections so LLM cannot alter chart math
   sections = lockValidatedChartsIntoSections(sections, validatedCharts);
 
+  // Sanitize zero-valued animated counter placeholders in content_plan channel audits
+  sections = sections.map((sec) => {
+    if (sec?.type !== 'content_plan' || !Array.isArray(sec.channelAudit)) return sec;
+    return {
+      ...sec,
+      channelAudit: sec.channelAudit.map((ca) => ({
+        ...ca,
+        whatWorks: sanitizeZeroCounterPlaceholders(ca.whatWorks).text,
+        whatIsMissing: sanitizeZeroCounterPlaceholders(ca.whatIsMissing).text,
+      })),
+    };
+  });
+
   // Filter out invalid citation IDs that don't exist in sources BEFORE verification
   const maxSourceId = sources.length;
   sections = sections.map((sec) => ({
@@ -684,8 +698,8 @@ Return ONLY { "sections": [...] }.`;
     sections.length === 0
       ? 'FAILED'
       : synthesisFailedBatches > 0 || strategicOptionsFailed
-      ? 'PARTIAL'
-      : 'SUCCESS';
+        ? 'PARTIAL'
+        : 'SUCCESS';
 
   // =========================================================================
   // STAGE 4: CLAIM EXTRACTION, SOURCE VERIFICATION & CONTRADICTION DETECTION
@@ -760,10 +774,10 @@ Return ONLY { "sections": [...] }.`;
     auditStatus === 'FAILED'
       ? `Audit FAILED (${batchErrors[0] || 'verification pipeline error'}). Claims could not be independently verified.`
       : auditStatus === 'NOT_RUN'
-      ? 'Claim verification audit did not run (no extractable claims or sources).'
-      : auditStatus === 'PARTIAL'
-      ? `Audit PARTIAL: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partial, ${stats.estimatedCount} est., ${stats.unverifiedCount} unverified (${stats.failedBatches}/${stats.totalBatches} batch(es) failed, extraction=${stats.extractionMode}, contradictionScan=${stats.contradictionScanStatus}).`
-      : `Audit COMPLETED (all batches ran): ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported. See Publication Gate for quality decision.`;
+        ? 'Claim verification audit did not run (no extractable claims or sources).'
+        : auditStatus === 'PARTIAL'
+          ? `Audit PARTIAL: ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partial, ${stats.estimatedCount} est., ${stats.unverifiedCount} unverified (${stats.failedBatches}/${stats.totalBatches} batch(es) failed, extraction=${stats.extractionMode}, contradictionScan=${stats.contradictionScanStatus}).`
+          : `Audit COMPLETED (all batches ran): ${stats.extractedClaimsCount} extracted, ${stats.verifiedCount} verified, ${stats.partiallySupportedCount} partially supported, ${stats.estimatedCount} estimates, ${stats.disputedCount} disputed, ${stats.unsupportedCount} unsupported. See Publication Gate for quality decision.`;
 
   const credibility = CredibilitySchema.parse({
     score: Math.round(rawScore),
@@ -788,6 +802,15 @@ Return ONLY { "sections": [...] }.`;
     contradictionScanStatus: stats.contradictionScanStatus ?? 'passed',
     auditStatus,
   });
+
+  // Deterministic cross-exhibit consistency validation before Publication Gate
+  const crossExhibitValidation = validateCrossExhibitConsistency({
+    sections,
+    marketSizingPlausibility,
+  });
+  for (const issue of crossExhibitValidation.issues || []) {
+    researchWarnings.push(`[Cross-Exhibit ${issue.code}] ${issue.message}`);
+  }
 
   // =========================================================================
   // STAGE 5: FINAL PUBLICATION GATE
@@ -838,6 +861,7 @@ Return ONLY { "sections": [...] }.`;
     calculationModels: calculated.calculationModels,
     financialValidation,
     marketSizingPlausibility,
+    crossExhibitValidation,
     credibility,
   };
 };
@@ -938,8 +962,8 @@ export function runPublicationGate({
     blockingIssues.length > 0
       ? 'BLOCK'
       : warnings.length > 0
-      ? 'PUBLISH_WITH_WARNINGS'
-      : 'PUBLISH';
+        ? 'PUBLISH_WITH_WARNINGS'
+        : 'PUBLISH';
 
   return PublicationGateSchema.parse({
     decision,

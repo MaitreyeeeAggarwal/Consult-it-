@@ -99,17 +99,46 @@ export function validateStrategicOptionsExhibit(rawExhibit, sources = [], compan
         });
       }
 
-      alternatives = alternatives.map((a, idx) => ({
-        ...a,
-        recommended: idx === recIdx,
-        netBenefitAssessment:
-          a.netBenefitAssessment ||
-          `Impact ${a.impactScore}/10 vs. Feasibility ${a.feasibilityScore}/10 (${idx === recIdx ? 'Highest risk-adjusted return' : 'Sub-optimal risk-reward trade-off'}).`,
-      }));
+      // Preserve original verdicts & rationale honestly — NEVER fabricate a new rationale to hide a contradiction!
+      const consistencyIssues = [];
+      alternatives = alternatives.map((a, idx) => {
+        const isRec = idx === recIdx;
+        if (isRec && /^\s*rejected\b/i.test(a.verdict || '')) {
+          consistencyIssues.push(
+            `Recommended option "${a.optionName}" carries a contradictory verdict starting with "Rejected".`
+          );
+        } else if (!isRec && /^\s*recommended\b/i.test(a.verdict || '')) {
+          consistencyIssues.push(
+            `Non-recommended option "${a.optionName}" carries a contradictory verdict starting with "Recommended".`
+          );
+        }
+        return {
+          ...a,
+          recommended: isRec,
+          netBenefitAssessment:
+            a.netBenefitAssessment ||
+            `Impact ${a.impactScore}/10 vs. Feasibility ${a.feasibilityScore}/10 (${isRec ? 'Highest risk-adjusted return' : 'Sub-optimal risk-reward trade-off'}).`,
+        };
+      });
 
       const recommendedOptionName =
         (recIdx !== -1 ? alternatives[recIdx].optionName : d.recommendedOptionName) ||
         'Phased Execution';
+
+      const recommendationRationale = String(d.recommendationRationale || '').trim();
+      const rationaleOptMatch = recommendationRationale.match(/\b(Option\s+[A-Z])\b/i);
+      const recOptMatch = recommendedOptionName.match(/\b(Option\s+[A-Z])\b/i);
+      if (
+        rationaleOptMatch &&
+        recOptMatch &&
+        rationaleOptMatch[1].toLowerCase() !== recOptMatch[1].toLowerCase()
+      ) {
+        consistencyIssues.push(
+          `Decision recommends "${recommendedOptionName}", but recommendationRationale cites "${rationaleOptMatch[1]}". Requires targeted regeneration — original rationale preserved.`
+        );
+      }
+
+      const consistencyStatus = consistencyIssues.length > 0 ? 'invalid' : 'valid';
 
       const supportingAssumptions =
         Array.isArray(d.supportingAssumptions) && d.supportingAssumptions.length > 0
@@ -182,8 +211,10 @@ export function validateStrategicOptionsExhibit(rawExhibit, sources = [], compan
         decisionTitle: d.decisionTitle.trim(),
         opportunitySummary: String(d.opportunitySummary || '').trim(),
         recommendedOptionName,
+        consistencyStatus,
+        consistencyIssues,
         recommendationRationale:
-          String(d.recommendationRationale || '').trim() ||
+          recommendationRationale ||
           `${recommendedOptionName} delivers the strongest risk-adjusted balance of impact and feasibility given current resources and market evidence.`,
         supportingAssumptions,
         reversalTriggers,
