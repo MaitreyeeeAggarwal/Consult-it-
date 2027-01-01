@@ -2,16 +2,25 @@ import { supabase as defaultSupabase, isSupabaseConfigured as defaultConfigured 
 import { runDbQuery } from './persistenceUtils.js';
 
 /**
- * Pure guardrail evaluator for hypothesis status promotion.
- * Rules:
- *  - Synthetic evidence NEVER promotes a hypothesis to 'supported' or 'contradicted'.
- *  - A single participant agreeing NEVER yields population-level 'supported' (min 2 independent participants required).
+ * Pure guardrail evaluator for hypothesis evidence levels.
+ *
+ * CRITICAL PRINCIPLE:
+ *   Two interviewed participants agreeing does NOT establish a population-level finding.
+ *
+ * Evidence Levels:
+ *   - individual:  One participant's experience or opinion
+ *   - recurring:   Similar findings across >= minRecurringParticipants independent participants
+ *   - segment:     Consistent pattern across a defined segment (requires explicit segmentCoverage)
+ *   - population:  Generalisable claim ONLY when an appropriate sampling methodology is explicitly attested
+ *
+ * Synthetic evidence NEVER promotes a hypothesis above 'untested'.
  */
 export function evaluateHypothesisStatusFromEvidence({
   supportingEdges = [],
   contradictingEdges = [],
   nodesById = new Map(),
-  minIndependentParticipants = 2,
+  minRecurringParticipants = 2,
+  samplingContext = null,
 }) {
   const realSupports = supportingEdges.filter((e) => {
     const n = nodesById.get(e.evidenceId);
@@ -23,56 +32,96 @@ export function evaluateHypothesisStatusFromEvidence({
   });
 
   const supportParticipants = new Set(
-    realSupports
-      .map((e) => nodesById.get(e.evidenceId)?.participantId || e.evidenceId)
+    realSupports.map((e) => nodesById.get(e.evidenceId)?.participantId || e.evidenceId)
   );
   const contradictParticipants = new Set(
-    realContradicts
-      .map((e) => nodesById.get(e.evidenceId)?.participantId || e.evidenceId)
+    realContradicts.map((e) => nodesById.get(e.evidenceId)?.participantId || e.evidenceId)
   );
 
   const supportCount = supportParticipants.size;
   const contradictCount = contradictParticipants.size;
+  const sampleSize = samplingContext?.sampleSize ?? supportCount + contradictCount;
+  const segmentCoverage = samplingContext?.segmentCoverage || null;
+  const recruitmentMethod = samplingContext?.recruitmentMethod || 'unspecified';
+  const samplingLimitations =
+    samplingContext?.samplingLimitations ||
+    'Qualitative pilot sample; not statistically representative of the broader population.';
+  const hasRepresentativeSampling = Boolean(samplingContext?.representativeSamplingVerified);
 
   if (supportCount === 0 && contradictCount === 0) {
     return {
       status: 'untested',
-      evidenceScope: 'participant',
+      evidenceLevel: 'individual',
+      evidenceScope: 'individual',
       supportingParticipantCount: 0,
       contradictingParticipantCount: 0,
+      sampleSize,
+      segmentCoverage,
+      recruitmentMethod,
+      samplingLimitations,
       rationale: 'No verified non-synthetic evidence linked yet.',
     };
   }
 
-  if (supportCount >= minIndependentParticipants && contradictCount === 0) {
+  let evidenceLevel = 'individual';
+  if (hasRepresentativeSampling && sampleSize >= 30 && Math.max(supportCount, contradictCount) >= minRecurringParticipants) {
+    evidenceLevel = 'population';
+  } else if (segmentCoverage && Math.max(supportCount, contradictCount) >= minRecurringParticipants) {
+    evidenceLevel = 'segment';
+  } else if (Math.max(supportCount, contradictCount) >= minRecurringParticipants) {
+    evidenceLevel = 'recurring';
+  }
+
+  if (supportCount >= minRecurringParticipants && contradictCount === 0) {
     return {
       status: 'supported',
-      evidenceScope: 'population',
+      evidenceLevel,
+      evidenceScope: evidenceLevel,
       supportingParticipantCount: supportCount,
       contradictingParticipantCount: contradictCount,
-      rationale: `Supported by ${supportCount} independent non-synthetic sources/participants with no contradictions.`,
+      sampleSize,
+      segmentCoverage,
+      recruitmentMethod,
+      samplingLimitations,
+      rationale:
+        evidenceLevel === 'population'
+          ? `Supported across ${supportCount} independent verified sources under representative sampling.`
+          : `Recurring finding across ${supportCount} independent non-synthetic participants (${evidenceLevel}-level only; not a population-wide conclusion).`,
     };
   }
 
-  if (contradictCount >= minIndependentParticipants && supportCount === 0) {
+  if (contradictCount >= minRecurringParticipants && supportCount === 0) {
     return {
       status: 'contradicted',
-      evidenceScope: 'population',
+      evidenceLevel,
+      evidenceScope: evidenceLevel,
       supportingParticipantCount: supportCount,
       contradictingParticipantCount: contradictCount,
-      rationale: `Contradicted by ${contradictCount} independent non-synthetic sources/participants.`,
+      sampleSize,
+      segmentCoverage,
+      recruitmentMethod,
+      samplingLimitations,
+      rationale:
+        evidenceLevel === 'population'
+          ? `Contradicted across ${contradictCount} independent verified sources under representative sampling.`
+          : `Recurring contradiction across ${contradictCount} independent non-synthetic participants (${evidenceLevel}-level only).`,
     };
   }
 
   return {
     status: 'inconclusive',
-    evidenceScope: supportCount >= minIndependentParticipants || contradictCount >= minIndependentParticipants ? 'population' : 'participant',
+    evidenceLevel,
+    evidenceScope: evidenceLevel,
     supportingParticipantCount: supportCount,
     contradictingParticipantCount: contradictCount,
+    sampleSize,
+    segmentCoverage,
+    recruitmentMethod,
+    samplingLimitations,
     rationale:
       supportCount > 0 && contradictCount > 0
         ? `Mixed evidence (${supportCount} supporting vs ${contradictCount} contradicting).`
-        : `Only ${Math.max(supportCount, contradictCount)} independent source/participant so far; insufficient for population-level conclusion (requires >= ${minIndependentParticipants}).`,
+        : `Individual-level signal (${Math.max(supportCount, contradictCount)} participant); requires >= ${minRecurringParticipants} independent participants for recurring status.`,
   };
 }
 
@@ -123,7 +172,7 @@ export function createEvidenceGraphRepository({
               claim_id: edge.claimId || null,
               hypothesis_id: edge.hypothesisId || null,
               relationship: edge.relationship,
-              scope: edge.scope || 'participant',
+              scope: edge.scope || 'individual',
               note: edge.note || null,
             },
           ])
@@ -146,9 +195,13 @@ export function createEvidenceGraphRepository({
               project_id: entry.projectId || null,
               version_number: entry.versionNumber,
               status: entry.status,
-              evidence_scope: entry.evidenceScope || 'participant',
+              evidence_scope: entry.evidenceScope || entry.evidenceLevel || 'individual',
               supporting_participant_count: entry.supportingParticipantCount || 0,
               contradicting_participant_count: entry.contradictingParticipantCount || 0,
+              sample_size: entry.sampleSize ?? null,
+              segment_coverage: entry.segmentCoverage || null,
+              recruitment_method: entry.recruitmentMethod || null,
+              sampling_limitations: entry.samplingLimitations || null,
               rationale: entry.rationale || '',
             },
           ])

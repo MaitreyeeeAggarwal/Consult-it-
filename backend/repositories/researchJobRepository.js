@@ -20,6 +20,9 @@ function normalizeJob(row) {
     maxRetries: Number(row.max_retries) || 1,
     startedAt: row.started_at || null,
     completedAt: row.completed_at || null,
+    workerId: row.worker_id || null,
+    leaseExpiresAt: row.lease_expires_at || null,
+    heartbeatAt: row.heartbeat_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -198,11 +201,68 @@ export function createResearchJobRepository({
     return data || null;
   }
 
+  /**
+   * Atomic conditional claim to prevent two workers from executing the same job.
+   * Claims only when status === 'QUEUED' OR (status === 'RUNNING' AND lease_expires_at < now()).
+   */
+  async function claimJob(jobId, workerId, leaseMs = 120_000) {
+    const nowIso = new Date().toISOString();
+    const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+    const { data } = await runDbQuery(
+      'Claim research job lease',
+      () =>
+        db
+          .from('research_jobs')
+          .update({
+            status: 'RUNNING',
+            worker_id: workerId,
+            heartbeat_at: nowIso,
+            lease_expires_at: leaseUntil,
+            started_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('job_id', jobId)
+          .or(`status.eq.QUEUED,and(status.eq.RUNNING,lease_expires_at.lt.${nowIso})`)
+          .select()
+          .maybeSingle(),
+      { configured }
+    );
+    return normalizeJob(data);
+  }
+
+  /**
+   * Extends lease expiry while this worker is actively running the job.
+   */
+  async function renewLease(jobId, workerId, leaseMs = 120_000) {
+    const nowIso = new Date().toISOString();
+    const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+    const { data } = await runDbQuery(
+      'Renew research job lease',
+      () =>
+        db
+          .from('research_jobs')
+          .update({
+            heartbeat_at: nowIso,
+            lease_expires_at: leaseUntil,
+            updated_at: nowIso,
+          })
+          .eq('job_id', jobId)
+          .eq('worker_id', workerId)
+          .eq('status', 'RUNNING')
+          .select()
+          .maybeSingle(),
+      { configured }
+    );
+    return normalizeJob(data);
+  }
+
   return {
     create,
     findByIdForUser,
     listForUser,
     listByStatus,
+    claimJob,
+    renewLease,
     updateInternal,
     cancelForUser,
     saveCompletedReport,

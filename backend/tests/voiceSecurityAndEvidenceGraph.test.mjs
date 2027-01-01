@@ -72,22 +72,44 @@ process.env.VOICE_WS_SECRET = 'unit-test-secret-key';
   });
   assert.equal(synRes.status, 'untested');
 
-  // Single participant agreeing stays inconclusive (participant scope)
+  // Single participant agreeing stays inconclusive (individual level)
   const oneRes = evaluateHypothesisStatusFromEvidence({
     supportingEdges: [{ evidenceId: 'ev_p1' }],
     nodesById: nodes,
   });
   assert.equal(oneRes.status, 'inconclusive');
-  assert.equal(oneRes.evidenceScope, 'participant');
+  assert.equal(oneRes.evidenceLevel, 'individual');
 
-  // Two independent verified participants promote to population-level supported
+  // Two independent verified participants promote to RECURRING only (NEVER auto-promote to population!)
   const twoRes = evaluateHypothesisStatusFromEvidence({
     supportingEdges: [{ evidenceId: 'ev_p1' }, { evidenceId: 'ev_p2' }],
     nodesById: nodes,
   });
   assert.equal(twoRes.status, 'supported');
-  assert.equal(twoRes.evidenceScope, 'population');
+  assert.equal(twoRes.evidenceLevel, 'recurring');
+  assert.notEqual(twoRes.evidenceLevel, 'population');
   assert.equal(twoRes.supportingParticipantCount, 2);
+
+  // Explicit segment coverage yields segment level (still not population)
+  const segRes = evaluateHypothesisStatusFromEvidence({
+    supportingEdges: [{ evidenceId: 'ev_p1' }, { evidenceId: 'ev_p2' }],
+    nodesById: nodes,
+    samplingContext: { sampleSize: 8, segmentCoverage: 'SME mortgage brokers (AU)' },
+  });
+  assert.equal(segRes.evidenceLevel, 'segment');
+  assert.equal(segRes.sampleSize, 8);
+
+  // Representative sampling with adequate sample size enables population level
+  const popRes = evaluateHypothesisStatusFromEvidence({
+    supportingEdges: [{ evidenceId: 'ev_p1' }, { evidenceId: 'ev_p2' }],
+    nodesById: nodes,
+    samplingContext: {
+      sampleSize: 40,
+      segmentCoverage: 'SME mortgage brokers (AU)',
+      representativeSamplingVerified: true,
+    },
+  });
+  assert.equal(popRes.evidenceLevel, 'population');
 
   // Mixed evidence stays inconclusive
   const mixedRes = evaluateHypothesisStatusFromEvidence({
