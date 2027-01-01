@@ -21,6 +21,7 @@ import { runCalculationEngine } from './calculationEngine.js';
 import { validateFinancialCalculations } from './financialValidator.js';
 import { buildValidatedCharts, lockValidatedChartsIntoSections } from './chartBuilder.js';
 import { generateStrategicOptionsExhibit } from './strategicDecisionService.js';
+import { discoverCompetitors } from './competitorDiscoveryService.js';
 
 /**
  * Deduplicates retrieved citations and assigns 1-based citation IDs,
@@ -246,29 +247,45 @@ export const orchestrateAgents = async (
     }
   }
 
-  // Build competitor list: user-supplied list + LLM-discovered real competitors if < 4
+  // Build competitor list from user-supplied targets + 90s multi-round competitorDiscoveryService
+  // (LLM synthesizes findings from this evidence — it does NOT invent the competitor list.)
   let competitorTargets = [...parsedCompetitors];
+  let discoverySummary = null;
   if (competitorTargets.length < 3) {
     try {
-      const { data: compDisc } = await callUnifiedLLM(
-        `Company: ${company} (${entityProfile.whatTheyDo})
-Category: ${entityProfile.subVertical} in ${geography}
-Already listed: ${competitorTargets.map((c) => c.name).join(', ') || 'None'}
-Category snippets:\n${specialistDossiers.map((d) => d.slice(0, 900)).join('\n')}`,
-        `Identify up to 5 real direct competitors in "${entityProfile.subVertical}" operating in or serving "${geography}". Return ONLY JSON: { "competitors": [ { "name": "string", "website": "" } ] }`,
-        { isJson: true, temperature: 0.2, maxTokens: 600, fast: true }
+      emit('retrieval', 38, 'Running multi-round competitor discovery (direct, indirect & benchmarks)...');
+      discoverySummary = await discoverCompetitors(
+        {
+          company,
+          website: siteData?.url || website,
+          description: entityProfile.whatTheyDo,
+          geography,
+          services: [entityProfile.subVertical, entityProfile.industryCategory].filter(Boolean),
+          customers: [entityProfile.targetCustomer].filter(Boolean),
+          businessModel: entityProfile.businessModel,
+          scale: entityProfile.isPrivateOrSmall ? 'local boutique SME' : 'large enterprise',
+        },
+        {
+          config: { timeBudgetMs: normalizedDepth === 'quick' ? 30_000 : 90_000 },
+        }
       );
-      const discovered = Array.isArray(compDisc?.competitors) ? compDisc.competitors : [];
+
+      // Add only confirmed direct & indirect competitors to deep-dive list (never force 5!).
+      // Industry benchmarks are kept separately so global giants are never conflated with direct peers.
       const seenNames = new Set(competitorTargets.map((c) => c.name.toLowerCase()));
-      for (const dc of discovered) {
+      for (const dc of [...discoverySummary.directCompetitors, ...discoverySummary.indirectCompetitors]) {
         if (dc?.name && !seenNames.has(dc.name.toLowerCase()) && dc.name.toLowerCase() !== company.toLowerCase()) {
           seenNames.add(dc.name.toLowerCase());
-          competitorTargets.push({ name: dc.name, website: dc.website || '' });
-          if (competitorTargets.length >= 6) break;
+          competitorTargets.push({
+            name: dc.name,
+            website: dc.url || dc.domain || '',
+            classification: dc.classification,
+            reasoning: dc.reasoning,
+          });
         }
       }
-    } catch {
-      // continue with existing competitorTargets
+    } catch (discErr) {
+      console.warn('[Agent Engine] Competitor discovery failed gracefully:', discErr.message);
     }
   }
 
@@ -332,13 +349,21 @@ Pricing Summary: ${entityProfile.pricingSummary}
 Value Proposition: ${entityProfile.valueProposition}
 ${siteData ? `\nCrawled Site Excerpt:\n${siteData.text.slice(0, 2600)}` : ''}`;
 
+  const benchmarkNote =
+    discoverySummary?.industryBenchmarks?.length > 0
+      ? `\n\n=== INDUSTRY BENCHMARKS (NOT DIRECT COMPETITORS — DO NOT LIST AS DIRECT PEERS) ===\n` +
+        discoverySummary.industryBenchmarks
+          .map((b) => `- ${b.name} (${b.domain || 'no domain'}): ${b.reasoning}`)
+          .join('\n')
+      : '';
+
   const competitorDossierBlock =
-    competitorDossiers.length > 0
+    (competitorDossiers.length > 0
       ? `=== PER-COMPETITOR DEEP-DIVE DOSSIERS (${competitorDossiers.length}) ===\n` +
         competitorDossiers
           .map((cd) => `--- COMPETITOR: ${cd.name} (${cd.website || 'no site'}) ---\n${cd.brief}`)
           .join('\n\n')
-      : '=== PER-COMPETITOR DOSSIERS ===\nNo specific competitors retrieved.';
+      : '=== PER-COMPETITOR DOSSIERS ===\nNo specific direct competitors retrieved.') + benchmarkNote;
 
   const secContextBlock = secData
     ? `=== VERIFIED U.S. SEC EDGAR 10-K GAAP DATA (${secData.entityName} | ${secData.ticker}) ===
@@ -419,8 +444,8 @@ ALLOWED SECTION SCHEMAS:
    { "type": "donut_chart", "title": "Action Title...", "description": "...", "segments": [{"label":"Segment A","value":58,"color":"#c8a84b"}], "insight": "...", "citations": [1] }
 7) "positioning_matrix":
    { "type": "positioning_matrix", "title": "Action Title...", "description": "...", "xAxisLabel": "GTM & Scale Execution →", "yAxisLabel": "Technical / Moat Depth →", "quadrants": {"topRight":"Category Leaders","topLeft":"Niche Innovators","bottomRight":"Scale Challengers","bottomLeft":"Legacy / Emerging"}, "points": [{"name":"...","x":82,"y":78,"highlight":true}], "insight": "...", "citations": [1] }
-8) "competitor_table":
-   { "type": "competitor_table", "title": "Action Title...", "columns": ["Player","Scale","Moat","GTM","Pricing","Core Edge"], "rows": [["Name", {"label":"22%","score":5}, {"label":"High","score":4}, {"label":"Strong","score":4}, {"label":"Value","score":3}, "Summary"]], "sevenPowersSummary": "...", "insight": "...", "citations": [1] }
+8) "competitor_table" (Qualitative, evidence-backed comparison ONLY — do NOT invent 0-100 scores like "92/100" without a cited source):
+   { "type": "competitor_table", "title": "Action Title...", "columns": ["Player","Classification","Target Segment","Pricing Model","Moat / Core Edge"], "rows": [["Name", "Direct Competitor | Indirect Competitor | Industry Benchmark", "Who they serve", "Observed pricing or Not Disclosed", "Evidence-backed edge [1]"]], "sevenPowersSummary": "...", "insight": "...", "citations": [1] }
 9) "scenario_table":
    { "type": "scenario_table", "title": "Action Title...", "description": "...", "scenarios": [{"name":"Bull Case","probability":"25%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."},{"name":"Base Case","probability":"50%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."},{"name":"Bear Case","probability":"25%","keyDrivers":["..."],"financialOutcome":"...","strategicImplication":"..."}], "insight": "...", "citations": [1] }
 10) "opportunities_risks":

@@ -7,6 +7,80 @@ function approxEqual(a, b, tolerance = 0.25) {
 }
 
 /**
+ * Validates whether two or more market estimates are comparable across
+ * geography, currency, reporting period, market definition, and data source.
+ * Non-comparable figures (e.g. Global USD vs Australian AUD) are separated
+ * rather than falsely labeled contradictory or combined into one chart.
+ */
+export function validateMarketEstimateComparability(estimates = []) {
+  const valid = (estimates || []).filter((e) => e && typeof e === 'object');
+  if (valid.length <= 1) {
+    return {
+      comparable: true,
+      issues: [],
+      separatedGroups: valid.length === 1 ? [valid] : [],
+      originalFiguresPreserved: valid.map((e) => ({
+        label: e.label || e.tier || 'estimate',
+        originalValue: e.originalValue ?? e.value ?? null,
+        currency: e.currency || 'unspecified',
+        geography: e.geography || 'unspecified',
+        period: e.period || 'unspecified',
+        marketDefinition: e.marketDefinition || 'unspecified',
+        sourceId: e.sourceId ?? null,
+      })),
+    };
+  }
+
+  const normalize = (v) => String(v || '').trim().toLowerCase();
+  const currencies = new Set(valid.map((e) => normalize(e.currency)).filter(Boolean));
+  const geographies = new Set(valid.map((e) => normalize(e.geography)).filter(Boolean));
+  const periods = new Set(valid.map((e) => normalize(e.period)).filter(Boolean));
+  const definitions = new Set(valid.map((e) => normalize(e.marketDefinition)).filter(Boolean));
+
+  const issues = [];
+  if (currencies.size > 1) {
+    issues.push(`Mixed currencies detected (${Array.from(currencies).join(' vs ').toUpperCase()}); do not combine without explicit FX conversion.`);
+  }
+  if (geographies.size > 1) {
+    issues.push(`Mixed geographies detected (${Array.from(geographies).join(' vs ')}); separate regional/global scopes rather than treating them as contradictory.`);
+  }
+  if (periods.size > 1) {
+    issues.push(`Mixed reporting periods detected (${Array.from(periods).join(' vs ')}).`);
+  }
+  if (definitions.size > 1) {
+    issues.push(`Different market definitions detected (${Array.from(definitions).join(' vs ')}); keep separate rather than combining into one chart.`);
+  }
+
+  // Group strictly comparable estimates by (currency | geography | period | marketDefinition)
+  const groupsMap = new Map();
+  for (const est of valid) {
+    const key = [
+      normalize(est.currency) || 'unknown',
+      normalize(est.geography) || 'unknown',
+      normalize(est.period) || 'unknown',
+      normalize(est.marketDefinition) || 'unknown',
+    ].join('|');
+    if (!groupsMap.has(key)) groupsMap.set(key, []);
+    groupsMap.get(key).push(est);
+  }
+
+  return {
+    comparable: issues.length === 0,
+    issues,
+    separatedGroups: Array.from(groupsMap.values()),
+    originalFiguresPreserved: valid.map((e) => ({
+      label: e.label || e.tier || 'estimate',
+      originalValue: e.originalValue ?? e.value ?? null,
+      currency: e.currency || 'unspecified',
+      geography: e.geography || 'unspecified',
+      period: e.period || 'unspecified',
+      marketDefinition: e.marketDefinition || 'unspecified',
+      sourceId: e.sourceId ?? null,
+    })),
+  };
+}
+
+/**
  * Stage 2C: Independent Validation Layer.
  * Independently recomputes every calculation model, verifies TAM/SAM/SOM invariants,
  * checks currency & period consistency, enforces Expedia-style comparability rules,

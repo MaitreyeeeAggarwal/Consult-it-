@@ -1457,9 +1457,19 @@ const renderContentPlan = (section, onSelectCitation) => (
             Influencer &amp; Creator Collaborations
           </div>
           <ul className="list-disc pl-4 space-y-1.5 text-xs text-gray-600 marker:text-[#c8a84b]">
-            {section.influencerTargets.map((inf, i) => (
-              <li key={i}>{inf}</li>
-            ))}
+            {section.influencerTargets.map((inf, i) => {
+              if (inf && typeof inf === 'object') {
+                const label = inf.handle || inf.name || 'Creator';
+                return (
+                  <li key={i}>
+                    <strong className="text-[#0b253a]">{label}</strong>
+                    {inf.platform ? <span className="text-gray-400"> ({inf.platform})</span> : null}
+                    {inf.reason || inf.audience ? ` — ${inf.reason || inf.audience}` : ''}
+                  </li>
+                );
+              }
+              return <li key={i}>{String(inf)}</li>;
+            })}
           </ul>
         </div>
       )}
@@ -1469,9 +1479,19 @@ const renderContentPlan = (section, onSelectCitation) => (
             Repeat-Booking &amp; Referral Hooks
           </div>
           <ul className="list-disc pl-4 space-y-1.5 text-xs text-gray-600 marker:text-[#c8a84b]">
-            {section.repeatBookingIdeas.map((idea, i) => (
-              <li key={i}>{idea}</li>
-            ))}
+            {section.repeatBookingIdeas.map((idea, i) => {
+              if (idea && typeof idea === 'object') {
+                const label = idea.idea || idea.title || '';
+                const desc = idea.description || idea.impact || '';
+                return (
+                  <li key={i}>
+                    {label ? <strong className="text-[#0b253a]">{label}</strong> : null}
+                    {label && desc ? ` — ${desc}` : desc}
+                  </li>
+                );
+              }
+              return <li key={i}>{String(idea)}</li>;
+            })}
           </ul>
         </div>
       )}

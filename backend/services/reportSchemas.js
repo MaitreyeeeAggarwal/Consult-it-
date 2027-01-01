@@ -88,6 +88,44 @@ const CoercedNumber = z.union([z.number(), z.string()]).transform((v) => {
   return Number.isFinite(n) ? n : 0;
 });
 
+/**
+ * Information-preserving coercion: accepts a single non-empty string and wraps
+ * it in a 1-element array instead of failing the entire exhibit.
+ * Never coerces missing/invalid required fields into fake data.
+ */
+const CoercedStringArray = z
+  .union([z.array(z.string()), z.string()])
+  .transform((v) => {
+    if (Array.isArray(v)) return v.map((s) => String(s).trim()).filter(Boolean);
+    const s = String(v || '').trim();
+    return s ? [s] : [];
+  });
+
+const InfluencerTargetItemSchema = z.union([
+  z.string(),
+  z
+    .object({
+      handle: z.string().optional(),
+      name: z.string().optional(),
+      platform: z.string().optional(),
+      reason: z.string().optional(),
+      audience: z.string().optional(),
+    })
+    .passthrough(),
+]);
+
+const RepeatBookingIdeaItemSchema = z.union([
+  z.string(),
+  z
+    .object({
+      idea: z.string().optional(),
+      title: z.string().optional(),
+      description: z.string().optional(),
+      impact: z.string().optional(),
+    })
+    .passthrough(),
+]);
+
 const ExecutiveSummarySchema = z
   .object({
     type: z.literal('executive_summary'),
@@ -405,10 +443,10 @@ const CompetitorDeepDivesSchema = z
           customerJourney: z.string().optional().default(''),
           swot: z
             .object({
-              strengths: z.array(z.string()).optional().default([]),
-              weaknesses: z.array(z.string()).optional().default([]),
-              opportunities: z.array(z.string()).optional().default([]),
-              threats: z.array(z.string()).optional().default([]),
+              strengths: CoercedStringArray.optional().default([]),
+              weaknesses: CoercedStringArray.optional().default([]),
+              opportunities: CoercedStringArray.optional().default([]),
+              threats: CoercedStringArray.optional().default([]),
             })
             .optional(),
           comparisonVsUs: z.string().optional().default(''),
@@ -436,7 +474,7 @@ const ContentPlanSchema = z
       .optional()
       .default([]),
     brandStoryAndTone: z.string().optional().default(''),
-    contentPillars: z.array(z.string()).optional().default([]),
+    contentPillars: CoercedStringArray.optional().default([]),
     threeMonthCalendar: z
       .array(
         z.object({
@@ -449,8 +487,16 @@ const ContentPlanSchema = z
       )
       .optional()
       .default([]),
-    influencerTargets: z.array(z.string()).optional().default([]),
-    repeatBookingIdeas: z.array(z.string()).optional().default([]),
+    influencerTargets: z
+      .union([z.array(InfluencerTargetItemSchema), z.string()])
+      .transform((v) => (Array.isArray(v) ? v : v.trim() ? [v.trim()] : []))
+      .optional()
+      .default([]),
+    repeatBookingIdeas: z
+      .union([z.array(RepeatBookingIdeaItemSchema), z.string()])
+      .transform((v) => (Array.isArray(v) ? v : v.trim() ? [v.trim()] : []))
+      .optional()
+      .default([]),
     platformPlan: z.string().optional().default(''),
     citations: CitationIdsSchema,
   })
