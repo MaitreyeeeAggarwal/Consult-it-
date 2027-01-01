@@ -1647,6 +1647,10 @@ const renderTextSection = (section, onSelectCitation) => {
   const bodyText = section.body || section.content || section.text || section.analysis || section.description;
   const bullets = section.bulletPoints || section.bullets || section.points || [];
   const parsedBody = tryParseJsonString(bodyText);
+  const looksLikeTruncatedJson =
+    !parsedBody &&
+    typeof bodyText === 'string' &&
+    /^\s*\{\s*"type"\s*:/.test(bodyText);
 
   if (!bodyText && bullets.length === 0) {
     return (
@@ -1660,6 +1664,15 @@ const renderTextSection = (section, onSelectCitation) => {
     <div className="max-w-3xl animate-in space-y-4">
       {parsedBody ? (
         renderStructuredFallback(parsedBody, onSelectCitation)
+      ) : looksLikeTruncatedJson ? (
+        <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50 text-xs text-amber-900 space-y-1">
+          <div className="font-bold uppercase tracking-wider text-[10px]">
+            Unformatted Exhibit (Legacy Saved Output)
+          </div>
+          <p className="leading-relaxed">
+            This previously saved exhibit was truncated during schema serialization. Regenerate the report to view the full structured exhibit.
+          </p>
+        </div>
       ) : bodyText ? (
         <p className="text-sm text-gray-600 leading-relaxed">
           <CitationText text={bodyText} onSelectCitation={onSelectCitation} />
@@ -1873,6 +1886,7 @@ export default function ReportView({
   persistenceStatus,
   persistenceError,
   onRetrySave,
+  onSignIn,
   onHome,
   onNewReport,
   onViewHistory,
@@ -2260,8 +2274,20 @@ export default function ReportView({
                 </div>
 
                 {persistenceStatus === 'FAILED' && persistenceError && (
-                  <div className="text-[11px] text-red-700">
-                    <strong>Not saved remotely:</strong> {persistenceError} (preserved in local browser history).
+                  <div className="text-[11px] text-red-700 leading-snug space-y-1">
+                    <div>
+                      <strong>Cloud save failed (separate from quality gate):</strong>{' '}
+                      {persistenceError} (preserved in local browser history).
+                    </div>
+                    {String(persistenceError).toLowerCase().includes('authentication') && onSignIn && (
+                      <button
+                        type="button"
+                        onClick={onSignIn}
+                        className="text-[11px] font-bold text-[#0b253a] underline hover:text-[#8c7233]"
+                      >
+                        Sign in to save this report to your account →
+                      </button>
+                    )}
                   </div>
                 )}
 

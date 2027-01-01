@@ -663,8 +663,93 @@ export const CredibilitySchema = z.object({
   auditStatus: AuditStatusEnum.optional().default('NOT_RUN'),
 });
 
+function humanizeFallbackKey(key) {
+  return String(key || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function summarizeMalformedSectionToReadableFallback(raw) {
+  const bullets = [];
+  let body = String(
+    raw.body ||
+      raw.content ||
+      raw.answer ||
+      raw.insight ||
+      raw.whitespaceSummary ||
+      raw.brandStoryAndTone ||
+      raw.description ||
+      ''
+  ).trim();
+
+  if (raw.type === 'competitor_deep_dives' && Array.isArray(raw.competitors)) {
+    for (const c of raw.competitors) {
+      if (!c || typeof c !== 'object') continue;
+      const parts = [
+        c.name ? `${c.name}:` : null,
+        c.marketPositioning || c.servicesOffered || '',
+        c.pricing ? `(Pricing: ${c.pricing})` : '',
+        c.takeawayForUs ? `Takeaway: ${c.takeawayForUs}` : '',
+      ].filter(Boolean);
+      if (parts.length) bullets.push(parts.join(' ').trim());
+    }
+  } else if (raw.type === 'content_plan') {
+    if (Array.isArray(raw.channelAudit)) {
+      for (const ch of raw.channelAudit) {
+        if (!ch || typeof ch !== 'object') continue;
+        bullets.push(
+          `${ch.channel || 'Channel'} — Works: ${ch.whatWorks || 'N/A'} | Missing: ${ch.whatIsMissing || 'N/A'}`
+        );
+      }
+    }
+    if (Array.isArray(raw.contentPillars) && raw.contentPillars.length) {
+      bullets.push(`Content Pillars: ${raw.contentPillars.filter(Boolean).join(', ')}`);
+    }
+    if (Array.isArray(raw.threeMonthCalendar)) {
+      for (const m of raw.threeMonthCalendar) {
+        if (!m || typeof m !== 'object') continue;
+        bullets.push(`${m.month || 'Month'}: ${m.theme || ''} (${m.formats || ''} · ${m.cadence || ''})`);
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(raw)) {
+      if (['type', 'title', 'citations', 'body', 'content', 'answer', 'insight'].includes(k)) continue;
+      if (typeof v === 'string' && v.trim()) {
+        bullets.push(`${humanizeFallbackKey(k)}: ${v.trim()}`);
+      } else if (Array.isArray(v)) {
+        for (const item of v.slice(0, 8)) {
+          if (typeof item === 'string' && item.trim()) {
+            bullets.push(`${humanizeFallbackKey(k)}: ${item.trim()}`);
+          } else if (item && typeof item === 'object') {
+            const label = Object.entries(item)
+              .filter(([, iv]) => typeof iv === 'string' || typeof iv === 'number')
+              .map(([ik, iv]) => `${humanizeFallbackKey(ik)}: ${iv}`)
+              .join(' · ');
+            if (label) bullets.push(label);
+          }
+        }
+      }
+    }
+  }
+
+  if (!body && bullets.length === 0) {
+    body = 'This exhibit could not be formatted cleanly from the model output. Regenerate this section to refresh structured details.';
+  }
+
+  return {
+    type: 'text_section',
+    title: String(raw.title || 'Strategic Analysis'),
+    body,
+    bulletPoints: Array.isArray(raw.bulletPoints || raw.bullets)
+      ? [...(raw.bulletPoints || raw.bullets), ...bullets]
+      : bullets,
+    citations: Array.isArray(raw.citations) ? raw.citations.filter((n) => Number.isInteger(n) && n > 0) : [],
+  };
+}
+
 /**
- * Validates raw section arrays with graceful fallback to text_section for malformed items.
+ * Validates raw section arrays with graceful readable fallback (NEVER raw JSON strings).
  */
 export function validateAndNormalizeSections(rawSections) {
   if (!Array.isArray(rawSections)) {
@@ -678,14 +763,11 @@ export function validateAndNormalizeSections(rawSections) {
     if (parsed.success) {
       normalized.push(parsed.data);
     } else {
-      // Fallback: coerce into a safe text_section rather than dropping valid prose
-      normalized.push({
-        type: 'text_section',
-        title: String(raw.title || 'Strategic Analysis'),
-        body: String(raw.body || raw.content || raw.answer || raw.insight || JSON.stringify(raw).slice(0, 500)),
-        bulletPoints: Array.isArray(raw.bulletPoints || raw.bullets) ? raw.bulletPoints || raw.bullets : [],
-        citations: Array.isArray(raw.citations) ? raw.citations : [],
-      });
+      console.warn(
+        `[ReportSchemas] Section "${raw.type || 'unknown'}" failed schema validation; converting to readable summary:`,
+        parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
+      );
+      normalized.push(summarizeMalformedSectionToReadableFallback(raw));
     }
   }
 

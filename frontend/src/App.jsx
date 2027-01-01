@@ -287,6 +287,10 @@ function App() {
           persistenceStatus={reportData?.report?.persistence_status === 'SAVED' ? 'SAVED' : persistenceStatus}
           persistenceError={persistenceError}
           onRetrySave={reportData ? () => persistReportToRemote(reportData, formData) : null}
+          onSignIn={() => {
+            setPendingStep('result')
+            setStep('auth')
+          }}
           onHome={() => setStep('landing')}
           onNewReport={() => setStep('form')}
           onViewHistory={() => setStep('history')}
