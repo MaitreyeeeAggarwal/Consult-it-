@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import LandingPage from './components/LandingPage'
 import AuthView from './components/AuthView'
 import ReportForm from './components/ReportForm'
@@ -7,16 +7,53 @@ import { SAMPLE_REPORT_PAYLOAD } from './data/sampleReport'
 import { apiUrl } from './config/api'
 import { supabase, isSupabaseAuthConfigured, authFetch } from './config/supabase'
 
-const ReportView = lazy(() => import('./components/ReportView'))
-const ReportHistory = lazy(() => import('./components/ReportHistory'))
-const ResearchPlannerView = lazy(() => import('./components/ResearchPlannerView'))
+import ReportView from './components/ReportView'
+import ReportHistory from './components/ReportHistory'
+import ResearchPlannerView from './components/ResearchPlannerView'
 
-function ViewLoadingFallback() {
-  return (
-    <div style={{ minHeight: '60vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#52606d', fontFamily: 'var(--font-sans)', fontSize: '0.85rem' }}>
-      Loading workspace view…
-    </div>
-  )
+class ViewErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props)
+    this.state = { hasError: false, message: '' }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error.' }
+  }
+
+  componentDidCatch(error) {
+    console.error('[ViewErrorBoundary] Caught view error:', error)
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ minHeight: '60vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px', fontFamily: 'var(--font-sans)', textAlign: 'center' }}>
+          <h2 style={{ fontFamily: 'var(--font-serif)', fontSize: '1.6rem', color: '#0b253a', marginBottom: '10px' }}>
+            Could not load this view
+          </h2>
+          <p style={{ color: '#52606d', fontSize: '0.9rem', maxWidth: '460px', marginBottom: '20px', lineHeight: 1.5 }}>
+            {this.state.message}
+          </p>
+          <div style={{ display: 'flex', gap: '12px' }}>
+            <button className="btn-primary" onClick={() => window.location.reload()}>
+              Reload Page
+            </button>
+            <button
+              className="btn-secondary"
+              onClick={() => {
+                this.setState({ hasError: false, message: '' })
+                this.props.onHome?.()
+              }}
+            >
+              Go Home
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }
 
 const CACHE_KEY = 'consultit_reports_cache'
@@ -287,7 +324,7 @@ function App() {
         />
       )}
       {step === 'result' && (
-        <Suspense fallback={<ViewLoadingFallback />}>
+        <ViewErrorBoundary onHome={() => setStep('landing')}>
           <ReportView
             report={reportData?.report}
             company={reportData?.company || formData.company}
@@ -306,10 +343,10 @@ function App() {
             onViewHistory={() => setStep('history')}
             onPlanInterviews={() => setStep('planner')}
           />
-        </Suspense>
+        </ViewErrorBoundary>
       )}
       {step === 'planner' && (
-        <Suspense fallback={<ViewLoadingFallback />}>
+        <ViewErrorBoundary onHome={() => setStep('landing')}>
           <ResearchPlannerView
             company={reportData?.company || formData.company}
             geography={reportData?.geography || formData.geography}
@@ -317,7 +354,7 @@ function App() {
             onBack={() => setStep('result')}
             onHome={() => setStep('landing')}
           />
-        </Suspense>
+        </ViewErrorBoundary>
       )}
       {step === 'error' && (
         <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px', fontFamily: 'var(--font-sans)' }}>
@@ -352,7 +389,7 @@ function App() {
         </div>
       )}
       {step === 'history' && (
-        <Suspense fallback={<ViewLoadingFallback />}>
+        <ViewErrorBoundary onHome={() => setStep('landing')}>
           <ReportHistory
             userId={guestId}
             onBack={() => setStep('landing')}
@@ -370,7 +407,7 @@ function App() {
               setStep('result')
             }}
           />
-        </Suspense>
+        </ViewErrorBoundary>
       )}
     </>
   )
