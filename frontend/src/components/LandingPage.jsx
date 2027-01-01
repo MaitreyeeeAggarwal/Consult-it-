@@ -104,8 +104,8 @@ export default function LandingPage({
               Research Workspace
             </a>
           </div>
-          <div className="flex items-center gap-3">
-            <button className="nav-btn" onClick={onViewHistory}>Saved Research</button>
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <button className="nav-btn whitespace-nowrap" onClick={onViewHistory}>Saved Research</button>
             {user ? (
               <div className="relative" ref={menuRef}>
                 <button
