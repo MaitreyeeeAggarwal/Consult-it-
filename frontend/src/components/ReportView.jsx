@@ -525,19 +525,49 @@ const renderMarketSizing = (section, onSelectCitation) => {
                 </span>
               )}
             </div>
-            <div className="w-full h-[210px]">
+            <div className="w-full h-[230px]">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+                <BarChart data={chartData} margin={{ top: 24, right: 12, left: -12, bottom: 0 }}>
                   <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#6b7280' }} />
                   <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#9ca3af' }} />
                   <RechartTooltip
                     formatter={(val) => [`${val} ${section.unit || ''}`, 'Market Size']}
                     contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.08)', fontSize: '11px' }}
                   />
-                  <Bar dataKey="value" fill={GOLD} radius={[6, 6, 0, 0]} barSize={44} />
+                  <Bar dataKey="value" fill={GOLD} radius={[6, 6, 0, 0]} barSize={44} isAnimationActive={false}>
+                    <LabelList
+                      dataKey="value"
+                      position="top"
+                      formatter={(val) => `${val}${section.unit ? ` ${section.unit}` : ''}`}
+                      style={{ fontSize: '11px', fontWeight: 700, fill: '#0b253a' }}
+                    />
+                  </Bar>
                 </BarChart>
               </ResponsiveContainer>
             </div>
+            {/* Supporting Data Table & Conversion Ratios */}
+            <table className="w-full mt-3 border-collapse text-[11px] border-t border-gray-100">
+              <thead>
+                <tr className="text-left text-[9px] uppercase tracking-wider text-gray-400">
+                  <th className="py-1.5 pr-2">Tier</th>
+                  <th className="py-1.5 pr-2 text-right">Value ({section.unit || '$B'})</th>
+                  <th className="py-1.5 text-right">% of Prior Tier</th>
+                </tr>
+              </thead>
+              <tbody>
+                {chartData.map((d, idx) => {
+                  const prev = idx > 0 ? Number(chartData[idx - 1].value) : null;
+                  const pct = prev && prev > 0 ? `${((Number(d.value) / prev) * 100).toFixed(1)}%` : '—';
+                  return (
+                    <tr key={idx} className="border-t border-gray-50">
+                      <td className="py-1 pr-2 font-semibold text-[#0b253a]">{d.label}</td>
+                      <td className="py-1 pr-2 text-right font-mono text-gray-700">{d.value}</td>
+                      <td className="py-1 text-right text-gray-500">{pct}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
 
@@ -592,9 +622,9 @@ const renderBarChart = (section, onSelectCitation) => {
         )}
         <ValidatedDatasetBadge section={section} />
       </div>
-      <div className="w-full h-[240px]">
+      <div className="w-full h-[250px]">
         <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={data} margin={{ top: 10, right: 16, left: -10, bottom: 0 }}>
+          <BarChart data={data} margin={{ top: 24, right: 16, left: -10, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
             <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#6b7280' }} />
             <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#9ca3af' }} />
@@ -603,9 +633,39 @@ const renderBarChart = (section, onSelectCitation) => {
               formatter={(val) => [`${val}${section.unit ? ` ${section.unit}` : ''}`, 'Value']}
               contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 10px rgba(0,0,0,0.08)', fontSize: '11px' }}
             />
-            <Bar dataKey="value" fill={GOLD} radius={[5, 5, 0, 0]} barSize={38} />
+            <Bar dataKey="value" fill={GOLD} radius={[5, 5, 0, 0]} barSize={38} isAnimationActive={false}>
+              <LabelList
+                dataKey="value"
+                position="top"
+                formatter={(val) => `${val}${section.unit ? ` ${section.unit}` : ''}`}
+                style={{ fontSize: '10px', fontWeight: 700, fill: '#0b253a' }}
+              />
+            </Bar>
           </BarChart>
         </ResponsiveContainer>
+      </div>
+      {/* Supporting Data Table (always visible in exports & PDF) */}
+      <div className="mt-3 pt-2 border-t border-gray-100 overflow-x-auto">
+        <table className="w-full border-collapse text-[11px]">
+          <thead>
+            <tr className="text-left text-[9px] uppercase tracking-wider text-gray-400">
+              <th className="py-1 pr-3">Period / Category</th>
+              <th className="py-1 pr-3 text-right">Value ({section.unit || 'units'})</th>
+              <th className="py-1 text-right">Series Type</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.map((d, idx) => (
+              <tr key={idx} className="border-t border-gray-50">
+                <td className="py-1 pr-3 font-medium text-[#0b253a]">{d.label}</td>
+                <td className="py-1 pr-3 text-right font-mono text-gray-700">{d.value}</td>
+                <td className="py-1 text-right text-gray-500">
+                  {/E$/i.test(String(d.label || '')) ? 'Forecast (Est.)' : 'Historical / Reported'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
       {(section.sourceNote || section.insight) && (
         <div className="mt-4 pt-3 border-t border-gray-100 space-y-1.5">
@@ -835,7 +895,7 @@ const renderPositioningMatrix = (section, onSelectCitation) => {
                 );
               }}
             />
-            <Scatter data={points}>
+            <Scatter data={points} isAnimationActive={false}>
               {points.map((pt, idx) => (
                 <Cell key={idx} fill={pt.highlight ? GOLD : NAVY} />
               ))}
@@ -848,6 +908,29 @@ const renderPositioningMatrix = (section, onSelectCitation) => {
         <span>{q.bottomLeft || 'Legacy / Emerging'}</span>
         <span>{q.bottomRight || 'Scale Challengers'}</span>
       </div>
+      {/* Supporting Coordinates Table */}
+      <table className="w-full mt-3 pt-2 border-collapse text-[11px] border-t border-gray-100">
+        <thead>
+          <tr className="text-left text-[9px] uppercase tracking-wider text-gray-400">
+            <th className="py-1 pr-2">Company</th>
+            <th className="py-1 pr-2 text-right">{section.xAxisLabel || 'X-Axis'}</th>
+            <th className="py-1 pr-2 text-right">{section.yAxisLabel || 'Y-Axis'}</th>
+            <th className="py-1 text-right">Note</th>
+          </tr>
+        </thead>
+        <tbody>
+          {points.map((pt, idx) => (
+            <tr key={idx} className="border-t border-gray-50">
+              <td className="py-1 pr-2 font-semibold text-[#0b253a]">{pt.name}</td>
+              <td className="py-1 pr-2 text-right font-mono text-gray-700">{pt.x}</td>
+              <td className="py-1 pr-2 text-right font-mono text-gray-700">{pt.y}</td>
+              <td className="py-1 text-right text-gray-500">
+                {pt.highlight ? 'Target (analytical estimate)' : 'Analytical estimate'}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
       {section.insight && (
         <p className="text-xs text-gray-600 italic mt-4 pt-3 border-t border-gray-100">
           <CitationText text={section.insight} onSelectCitation={onSelectCitation} />

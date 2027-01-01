@@ -154,7 +154,7 @@ function DecisionBlock({ decision, CitationText, onSelectCitation }) {
                     );
                   }}
                 />
-                <Scatter data={scatterData}>
+                <Scatter data={scatterData} isAnimationActive={false}>
                   {scatterData.map((pt, idx) => (
                     <Cell key={idx} fill={pt.recommended ? GOLD : NAVY} />
                   ))}
@@ -167,6 +167,9 @@ function DecisionBlock({ decision, CitationText, onSelectCitation }) {
               </ScatterChart>
             </ResponsiveContainer>
           </div>
+          <p className="mt-2 pt-2 border-t border-gray-100 text-[10px] text-gray-500">
+            <strong>Scoring Rubric (analytical estimates, 1–10):</strong> Impact = expected revenue/margin/moat upside; Feasibility = execution speed, cost &amp; risk. Exact coordinates shown in the comparison table below.
+          </p>
         </div>
       )}
 

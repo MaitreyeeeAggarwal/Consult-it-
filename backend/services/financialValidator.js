@@ -81,6 +81,83 @@ export function validateMarketEstimateComparability(estimates = []) {
 }
 
 /**
+ * Checks TAM / SAM / SOM plausibility WITHOUT arbitrary SME dollar ceilings.
+ * Evaluates market definitions, geography, currency, period, hierarchy,
+ * SOM capture % assumptions, and bottom-up customer/pricing/capacity support.
+ * Never silently rewrites or deletes original estimates.
+ */
+export function validateMarketSizingPlausibility({
+  tam = null,
+  sam = null,
+  som = null,
+  marketDefinition = '',
+  geography = '',
+  currency = '',
+  period = '',
+  methodology = '',
+  bottomUpAssumptions = null,
+} = {}) {
+  const flags = [];
+  const originalEstimates = { tam, sam, som, geography, currency, period, marketDefinition };
+
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const tamVal = num(tam?.valueBillions ?? tam);
+  const samVal = num(sam?.valueBillions ?? sam);
+  const somVal = num(som?.valueBillions ?? som);
+
+  if (!marketDefinition) flags.push({ code: 'MISSING_DEFINITION', severity: 'warning', message: 'Market definition is missing.' });
+  if (!geography) flags.push({ code: 'MISSING_GEOGRAPHY', severity: 'warning', message: 'Geography scope is missing.' });
+  if (!currency) flags.push({ code: 'MISSING_CURRENCY', severity: 'warning', message: 'Currency basis is missing.' });
+  if (!period) flags.push({ code: 'MISSING_PERIOD', severity: 'warning', message: 'Reporting period/target year is missing.' });
+
+  if (tamVal !== null && samVal !== null && samVal > tamVal) {
+    flags.push({ code: 'SAM_EXCEEDS_TAM', severity: 'high', message: 'SAM exceeds TAM.' });
+  }
+  if (samVal !== null && somVal !== null && somVal > samVal) {
+    flags.push({ code: 'SOM_EXCEEDS_SAM', severity: 'high', message: 'SOM exceeds SAM.' });
+  }
+
+  const somCapturePctOfSam =
+    samVal && samVal > 0 && somVal !== null ? Number(((somVal / samVal) * 100).toFixed(2)) : null;
+
+  const hasBottomUp = Boolean(
+    bottomUpAssumptions &&
+      Number.isFinite(bottomUpAssumptions.targetCustomers) &&
+      Number.isFinite(bottomUpAssumptions.avgAnnualRevenuePerCustomer) &&
+      bottomUpAssumptions.hasDeliveryCapacityCheck
+  );
+
+  // Flag unusually large capture assumptions (>10% of SAM) if unsupported by bottom-up math.
+  // NO arbitrary dollar ceiling: a large SOM WITH defensible bottom-up assumptions passes!
+  if (somCapturePctOfSam !== null && somCapturePctOfSam > 10 && !hasBottomUp) {
+    flags.push({
+      code: 'HIGH_SOM_CAPTURE_UNSUPPORTED',
+      severity: 'high',
+      message: `SOM implies ${somCapturePctOfSam}% capture of SAM without bottom-up customer, pricing, and delivery-capacity assumptions. Needs validation (original estimate preserved).`,
+    });
+  } else if (somCapturePctOfSam !== null && somCapturePctOfSam > 10 && hasBottomUp) {
+    flags.push({
+      code: 'HIGH_SOM_CAPTURE_DOCUMENTED',
+      severity: 'info',
+      message: `SOM implies ${somCapturePctOfSam}% capture of SAM, backed by documented bottom-up assumptions.`,
+    });
+  }
+
+  if (!methodology) {
+    flags.push({ code: 'MISSING_METHODOLOGY', severity: 'warning', message: 'Explicit market-sizing methodology is missing.' });
+  }
+
+  const hasHighFlags = flags.some((f) => f.severity === 'high');
+  return {
+    status: hasHighFlags ? 'needs_validation' : flags.some((f) => f.severity === 'warning') ? 'review_recommended' : 'plausible',
+    somCapturePctOfSam,
+    hasBottomUpAssumptions: hasBottomUp,
+    flags,
+    originalEstimates,
+  };
+}
+
+/**
  * Stage 2C: Independent Validation Layer.
  * Independently recomputes every calculation model, verifies TAM/SAM/SOM invariants,
  * checks currency & period consistency, enforces Expedia-style comparability rules,

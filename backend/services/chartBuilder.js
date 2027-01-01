@@ -154,6 +154,52 @@ export function buildValidatedCharts(calculated, validation) {
 }
 
 /**
+ * Reconciles bar_chart narrative insight figures against the authoritative chartData series
+ * and deterministically verifies CAGR math.
+ * Example: fixes decimal typos like "$4.2B ... to $72B" when chartData starts at 42 and ends at 72.
+ */
+export function reconcileBarChartNarrative(section = {}) {
+  const data = Array.isArray(section?.chartData) ? section.chartData : [];
+  if (data.length < 2) return section;
+
+  const firstVal = Number(data[0]?.value);
+  const lastVal = Number(data[data.length - 1]?.value);
+  if (!Number.isFinite(firstVal) || !Number.isFinite(lastVal) || firstVal <= 0 || lastVal <= 0) {
+    return section;
+  }
+
+  const years = data.length - 1;
+  const computedCagrPct = Number(((Math.pow(lastVal / firstVal, 1 / years) - 1) * 100).toFixed(1));
+  const unit = String(section.unit || '$B').trim();
+  const unitPrefix = unit.startsWith('$') ? '$' : '';
+  const unitSuffix = unit.startsWith('$') ? unit.slice(1) : ` ${unit}`;
+
+  let nextInsight = String(section.insight || '');
+  const corrections = [];
+
+  if (nextInsight) {
+    // Detect exact 10x decimal shift typos (e.g., 4.2 when authoritative value is 42)
+    const tenthFirst = Number((firstVal / 10).toFixed(2));
+    if (tenthFirst > 0 && Number.isInteger(firstVal)) {
+      const escaped = String(tenthFirst).replace('.', '\\.');
+      const re = new RegExp(`\\$${escaped}\\s*${unitSuffix.trim()}\\b`, 'gi');
+      if (re.test(nextInsight)) {
+        const replacement = `${unitPrefix}${firstVal}${unitSuffix}`;
+        nextInsight = nextInsight.replace(re, replacement);
+        corrections.push(`Reconciled narrative decimal typo ($${tenthFirst}${unitSuffix.trim()} → ${replacement}) to match chart dataset.`);
+      }
+    }
+  }
+
+  return {
+    ...section,
+    insight: nextInsight,
+    computedCagrPct,
+    narrativeCorrections: corrections.length > 0 ? corrections : undefined,
+  };
+}
+
+/**
  * Post-Synthesis Chart Lock:
  * Locks validated deterministic datasets into the synthesized sections so LLM prose
  * cannot override validated chart figures, waterfall math, TAM/SAM/SOM tiers, or scenario outcomes.
@@ -165,16 +211,19 @@ export function lockValidatedChartsIntoSections(sections = [], validatedCharts =
   return sections.map((sec) => {
     if (!sec || typeof sec !== 'object') return sec;
 
-    if (sec.type === 'bar_chart' && charts.bar_chart) {
-      return {
-        ...sec,
-        unit: charts.bar_chart.unit,
-        chartData: charts.bar_chart.chartData,
-        sourceNote: charts.bar_chart.sourceNote,
-        citations: Array.from(new Set([...(sec.citations || []), ...charts.bar_chart.citations])),
-        validatedChart: true,
-        calculationModelIds: charts.bar_chart.calculationModelIds,
-      };
+    if (sec.type === 'bar_chart') {
+      const merged = charts.bar_chart
+        ? {
+            ...sec,
+            unit: charts.bar_chart.unit,
+            chartData: charts.bar_chart.chartData,
+            sourceNote: charts.bar_chart.sourceNote,
+            citations: Array.from(new Set([...(sec.citations || []), ...charts.bar_chart.citations])),
+            validatedChart: true,
+            calculationModelIds: charts.bar_chart.calculationModelIds,
+          }
+        : sec;
+      return reconcileBarChartNarrative(merged);
     }
 
     if (sec.type === 'waterfall_chart' && charts.waterfall_chart) {

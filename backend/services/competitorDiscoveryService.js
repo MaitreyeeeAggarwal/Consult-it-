@@ -266,6 +266,38 @@ async function runWithConcurrencyAndDeadline(items, workerFn, { maxConcurrency, 
 /**
  * Default web search adapter reusing existing researchTools.searchWebGeneral.
  */
+const REPORT_TITLE_PATTERNS = [
+  /\bmagic quadrant\b/i,
+  /\bprovider lens\b/i,
+  /\bmarket (?:size|report|outlook|forecast|research|overview|analysis)\b/i,
+  /\bglobal leaders\b/i,
+  /\btop \d+\b/i,
+  /\bbest \d+\b/i,
+  /\bfor (?:fao|bpo|saas|finance|accounting)\b/i,
+  /\bservices\s+20\d{2}\b/i,
+  /\b20\d{2}\s+(?:report|guide|ranking|index)\b/i,
+  /\bpress release\b/i,
+  /\benterprise times\b/i,
+  /\bisg\b/i,
+  /\bgartner\b/i,
+  /\bforrester\b/i,
+  /\bstatista\b/i,
+  /\bgrand view\b/i,
+  /\bmordor intelligence\b/i,
+];
+
+/**
+ * Filters out research report headlines, news articles, and analyst rankings
+ * so they are never mistakenly treated as competitor company names.
+ */
+export function isLikelyArticleOrReportTitle(name = '') {
+  const s = String(name || '').trim();
+  if (!s || s.length < 2) return true;
+  if (s.includes(':') && s.length > 35) return true;
+  if (s.split(/\s+/).length > 7) return true;
+  return REPORT_TITLE_PATTERNS.some((re) => re.test(s));
+}
+
 async function defaultSearchAdapter(query, geography) {
   const res = await searchWebGeneral(query, { maxResults: 8, geography });
   const list = Array.isArray(res) ? res : res?.results || [];
@@ -347,7 +379,7 @@ export async function discoverCompetitors(
       if (candidatesById.size >= cfg.maxCandidates) break;
       const name = String(raw?.name || '').trim();
       const domain = String(raw?.domain || (raw?.url ? extractDomain(raw.url) : '')).toLowerCase().trim();
-      if (!name || (domain && AGGREGATOR_DOMAINS.has(domain))) continue;
+      if (!name || isLikelyArticleOrReportTitle(name) || (domain && AGGREGATOR_DOMAINS.has(domain))) continue;
 
       const identity = normalizeCompanyIdentity(name, domain);
       if (identity === targetIdentity || candidatesById.has(identity)) continue;

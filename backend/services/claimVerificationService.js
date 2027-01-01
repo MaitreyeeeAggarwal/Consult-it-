@@ -691,6 +691,104 @@ export function enforceVerificationGuardrails(
   return { claims, contradictions };
 }
 
+const ARBITRARY_SCORE_REGEX = /\b(?:score\s*(?:of\s*)?\d+(?:\.\d+)?(?:\s*\/\s*\d+)?|\d{1,3}\s*\/\s*100|\d(?:\.\d+)?\s*\/\s*5\s*(?:rating|score)?)\b/i;
+
+export function containsArbitraryCompetitiveScore(text = '') {
+  return ARBITRARY_SCORE_REGEX.test(String(text || ''));
+}
+
+/**
+ * Classifies a claim into one of four distinct epistemic categories:
+ *   - FACTUAL: externally verifiable factual or numerical assertion
+ *   - COMPANY_REPORTED: self-reported claim substantiated only by the company's own site/materials
+ *   - ANALYTICAL_JUDGMENT: subjective rating, score, or strategic judgment (requires rubric/methodology)
+ *   - ESTIMATE: projection, guesstimate, or modeled assumption
+ */
+export function classifyClaimCategory(claimText = '', claimType = 'factual', source = null) {
+  if (claimType === 'estimate' || claimType === 'assumption' || looksLikeEstimateOrAssumption(claimText)) {
+    return 'ESTIMATE';
+  }
+  if (containsArbitraryCompetitiveScore(claimText) || /\b(harvey ball|moat depth|pricing transparency|positioning score|best-in-class)\b/i.test(String(claimText || ''))) {
+    return 'ANALYTICAL_JUDGMENT';
+  }
+  if (source?.tier === 'Company Website') {
+    return 'COMPANY_REPORTED';
+  }
+  return 'FACTUAL';
+}
+
+/**
+ * Guards against a company's own marketing website independently verifying
+ * an arbitrary numerical competitive rating or score.
+ * Never mutates sections[]; returns a new claim annotation object.
+ */
+export function applySelfReportedRatingGuard(claim, source) {
+  if (!claim || typeof claim !== 'object') return claim;
+  const claimCategory = classifyClaimCategory(claim.claimText, claim.claimType, source);
+  const next = { ...claim, claimCategory };
+
+  if (
+    source?.tier === 'Company Website' &&
+    containsArbitraryCompetitiveScore(claim.claimText) &&
+    claim.confidence === 'verified'
+  ) {
+    next.confidence = 'unsupported';
+    next.verificationStatus = 'unverified';
+    next.explanation = `${claim.explanation ? `${claim.explanation} ` : ''}Downgraded: a company's own marketing website cannot independently verify an arbitrary numerical competitive rating without a sourced scoring rubric.`;
+    return next;
+  }
+
+  if (source?.tier === 'Company Website' && claimCategory === 'COMPANY_REPORTED' && claim.confidence === 'verified') {
+    next.explanation = `${claim.explanation ? `${claim.explanation} ` : ''}Company-reported fact (substantiates what the company claims about itself, not independent third-party verification).`;
+  }
+
+  return next;
+}
+
+/**
+ * Groups contradictions by root cause while preserving EVERY affected claim's disputed status.
+ * Prevents the exact same underlying contradiction repeated across multiple exhibits
+ * from multiplying penalties, while keeping genuinely distinct contradictions separate.
+ */
+export function groupContradictionsByRootCause(contradictions = [], claims = []) {
+  const claimToExhibit = new Map();
+  for (const cl of claims || []) {
+    if (cl?.id) claimToExhibit.set(cl.id, cl.sectionIndex ?? 0);
+  }
+
+  const normalizeTopic = (t = '') =>
+    String(t || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(' ')
+      .filter((w) => w.length >= 3)
+      .slice(0, 5)
+      .join('_');
+
+  const rootCauseSeen = new Map();
+  return (contradictions || []).map((cf, idx) => {
+    const cid = cf.id || `conflict-${idx + 1}`;
+    const topicKey = normalizeTopic(cf.topic) || cid;
+    if (!rootCauseSeen.has(topicKey)) {
+      rootCauseSeen.set(topicKey, `rc_${topicKey}`);
+    }
+    const affectedClaimIds = Array.from(new Set(cf.claimIds || []));
+    const affectedExhibitIds = Array.from(
+      new Set(affectedClaimIds.map((id) => claimToExhibit.get(id)).filter((v) => v !== undefined))
+    );
+    return {
+      contradiction_id: cid,
+      root_cause_id: rootCauseSeen.get(topicKey),
+      topic: cf.topic || '',
+      severity: cf.severity || 'medium',
+      affected_claim_ids: affectedClaimIds,
+      affected_exhibit_ids: affectedExhibitIds,
+      resolutionNote: cf.resolutionNote || '',
+    };
+  });
+}
+
 /**
  * Computes fail-safe AUDIT_STATUS strictly from batch & stage outcomes.
  * Never returns PASSED when any verification batch failed, extraction degraded,

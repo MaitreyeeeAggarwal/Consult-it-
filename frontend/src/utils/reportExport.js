@@ -399,7 +399,8 @@ export async function exportReportAsWord({ report, company, type, geography, rep
 
   const sourcesHtml = (report?.sources || []).length
     ? `<div style="margin-top:28px;border-top:2px solid #0b253a;padding-top:12px;">
-        <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;">Verified Sources &amp; Citation Registry</h2>
+        <h2 style="font-family:Georgia,serif;font-size:14pt;color:#0b253a;">Retrieved Sources &amp; Citation Registry</h2>
+        <p style="font-size:8.5pt;color:#6b7280;margin-top:2px;">Note: Listing a source here confirms it was retrieved — check the Claim Verification section below for whether specific claims are actually supported by each source.</p>
         <p style="font-size:9.5pt;color:#4b5563;">Confidence Score: <strong>${credScore}%</strong> — ${escapeHtml(credNote)}</p>
         <table style="width:100%;border-collapse:collapse;font-size:9pt;">
           <thead><tr style="background:#f3f4f6;"><th style="padding:6px;text-align:left;">ID</th><th style="padding:6px;text-align:left;">Source</th><th style="padding:6px;text-align:left;">Dates</th><th style="padding:6px;text-align:left;">Tier</th><th style="padding:6px;text-align:left;">URL</th></tr></thead>
@@ -465,9 +466,19 @@ export async function exportReportAsWord({ report, company, type, geography, rep
   URL.revokeObjectURL(url);
 }
 
-export function exportReportAsPdf({ company, type } = {}) {
+export function exportReportAsPdf({ company, type, reportId = '' } = {}) {
   const prevTitle = document.title;
-  document.title = buildExportFileName(company, type);
+  const cleanTitle = buildExportFileName(company, type);
+  document.title = reportId ? `${cleanTitle} (${reportId})` : cleanTitle;
+
+  // Strip sensitive URL fragments (e.g. #access_token=...) before printing so tokens never leak into PDF footers
+  if (typeof window !== 'undefined' && window.location?.hash) {
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch {
+      // ignore if restricted
+    }
+  }
 
   const restoreTitle = () => {
     document.title = prevTitle;

@@ -18,7 +18,7 @@ import { callUnifiedLLM } from './llmRouter.js';
 import { verifyReportClaims } from './claimVerificationService.js';
 import { extractStructuredFinancialDataset } from './financialExtractionService.js';
 import { runCalculationEngine } from './calculationEngine.js';
-import { validateFinancialCalculations } from './financialValidator.js';
+import { validateFinancialCalculations, validateMarketSizingPlausibility } from './financialValidator.js';
 import { buildValidatedCharts, lockValidatedChartsIntoSections } from './chartBuilder.js';
 import { generateStrategicOptionsExhibit } from './strategicDecisionService.js';
 import { discoverCompetitors } from './competitorDiscoveryService.js';
@@ -399,7 +399,38 @@ Annual Series ($B): ${JSON.stringify(secData.annualSeries)}
 
   const calculated = runCalculationEngine(structuredDataset, secData);
   const financialValidation = validateFinancialCalculations(structuredDataset, calculated);
+
+  // Wire market-sizing plausibility check BEFORE Stage 3 synthesis (preserving original estimates)
+  let marketSizingPlausibility = null;
+  if (calculated?.marketSizing) {
+    const ms = calculated.marketSizing;
+    marketSizingPlausibility = validateMarketSizingPlausibility({
+      tam: ms.tam,
+      sam: ms.sam,
+      som: ms.som,
+      marketDefinition: ms.marketMetricBasis || ms.methodology || '',
+      geography,
+      currency: calculated.baseCurrency,
+      period: ms.targetYear ? String(ms.targetYear) : '',
+      methodology: ms.methodology || '',
+    });
+    if (marketSizingPlausibility.flags?.length > 0) {
+      for (const fl of marketSizingPlausibility.flags) {
+        if (fl.severity === 'high' || fl.severity === 'warning') {
+          financialValidation.warnings.push(`[Market Plausibility] ${fl.message}`);
+        }
+      }
+      financialValidation.warnings = Array.from(new Set(financialValidation.warnings));
+      if (marketSizingPlausibility.status === 'needs_validation' && financialValidation.status === 'passed') {
+        financialValidation.status = 'passed_with_warnings';
+      }
+    }
+  }
+
   const validatedCharts = buildValidatedCharts(calculated, financialValidation);
+  if (marketSizingPlausibility) {
+    validatedCharts.factSheetText = `${validatedCharts.factSheetText}\nMARKET SIZING PLAUSIBILITY STATUS: ${marketSizingPlausibility.status.toUpperCase()} | SOM % OF SAM: ${marketSizingPlausibility.somCapturePctOfSam ?? 'N/A'}% | FLAGS: ${(marketSizingPlausibility.flags || []).map((f) => f.message).join(' ; ') || 'None'} (Original estimates preserved; do NOT silently delete or present unvalidated capture assumptions as certain.)`;
+  }
 
   if (financialValidation.blockedCalculations?.length > 0) {
     emit(
@@ -427,7 +458,8 @@ STRICT CONSULTING STANDARDS:
 1. SCQA + PYRAMID PRINCIPLE: Every section headline MUST be a sharp, quantified Action Title (a full-sentence assertion answering "So What?"). Never write generic titles like "Market Analysis" or "Competitors".
 2. GROUNDING & HONESTY: Ground every metric in the provided SEC EDGAR data, VALIDATED QUANTITATIVE FACT SHEET, and Specialist Web Research. Cite sources inline as [1], [2] matching the Verified Citation Registry, and list those integer IDs in each section's "citations" array. If a figure is modeled or estimated, explicitly label it "(Est.)". Never invent precision.
 3. CONSUME VALIDATED NUMBERS ONLY: Do NOT independently calculate or invent chart numbers, waterfall totals, margins, CAGRs, or TAM/SAM/SOM figures. Consume the exact numbers from the VALIDATED QUANTITATIVE FACT SHEET. Never compare recognized Revenue against Gross Bookings/GMV to compute market share, and never present TAM as SOM.
-4. MECE COVERAGE: No repetitive filler across sections. Every exhibit must advance the strategic decision.
+4. HONEST EVIDENCE & ANALYTICAL DEPTH: Never report undisclosed private-company revenue as zero, never invent leadership quotations, never invent willingness-to-pay numbers, and distinguish "not detected" from "confirmed absent". Avoid irrelevant local channels (e.g., clinics/daycares) unless directly supported by buyer behavior. Ensure recommended strategic options and their rationale agree without contradictions.
+5. MECE COVERAGE: No repetitive filler across sections. Every exhibit must advance the strategic decision.
 
 ALLOWED SECTION SCHEMAS:
 1) "executive_summary" (MUST BE SECTION 1):
@@ -805,6 +837,7 @@ Return ONLY { "sections": [...] }.`;
     auditErrors: batchErrors,
     calculationModels: calculated.calculationModels,
     financialValidation,
+    marketSizingPlausibility,
     credibility,
   };
 };
