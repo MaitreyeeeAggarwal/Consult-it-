@@ -5,8 +5,12 @@ import {
   approveInterviewPlan,
 } from '../services/interviewDesigner/interviewDesignerService.js';
 import { PersistenceError } from '../repositories/persistenceUtils.js';
+import { requireAuth } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
+
+// All Interview Plan routes require a verified Supabase Auth identity.
+router.use('/interview-plans', requireAuth);
 
 function sendError(res, err, fallbackMsg) {
   if (err instanceof PersistenceError) {

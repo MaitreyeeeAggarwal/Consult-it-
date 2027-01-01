@@ -7,8 +7,12 @@ import {
   listCampaignParticipants,
 } from '../services/campaign/campaignService.js';
 import { PersistenceError } from '../repositories/persistenceUtils.js';
+import { requireAuth } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
+
+// All Campaign routes require a verified Supabase Auth identity.
+router.use('/campaigns', requireAuth);
 
 function sendError(res, err, fallbackMsg) {
   if (err instanceof PersistenceError) {

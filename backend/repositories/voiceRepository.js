@@ -52,23 +52,83 @@ export function createVoiceRepository({
     return data || null;
   }
 
-  async function saveConsent(record) {
-    await runDbQuery(
-      'Save interview consent',
+  /**
+   * Saves a single typed consent record ('contact' | 'research' | 'recording')
+   * into the 3-tier public.consent_records audit table.
+   */
+  async function saveConsentRecord({
+    projectId = null,
+    participantId = null,
+    interviewId = null,
+    consentType,
+    granted,
+    consentSource = 'verbal_call_disclosure',
+    purpose = 'Active research interview',
+    wordingShown = 'Disclosed AI research interviewer and requested consent before proceeding.',
+    grantedAt = null,
+    revokedAt = null,
+    recordedBy = null,
+  }) {
+    const { data } = await runDbQuery(
+      'Save consent record',
       () =>
-        db.from('interview_consent').insert([
-          {
-            participant_id: record.participantId || null,
-            interview_id: record.interviewId,
-            disclosed_ai: Boolean(record.disclosedAi),
-            recording_consent: Boolean(record.recordingConsent),
-            opted_out: Boolean(record.optedOut),
-            consent_timestamp: record.consentTimestamp || null,
-            opt_out_at: record.optOutAt || null,
-          },
-        ]),
+        db
+          .from('consent_records')
+          .insert([
+            {
+              project_id: projectId,
+              participant_id: participantId,
+              interview_id: interviewId,
+              consent_type: consentType,
+              granted: Boolean(granted),
+              consent_source: consentSource,
+              purpose,
+              wording_shown: wordingShown,
+              granted_at: grantedAt || new Date().toISOString(),
+              revoked_at: revokedAt,
+              recorded_by: recordedBy,
+            },
+          ])
+          .select()
+          .single(),
       { configured }
     );
+    return data || null;
+  }
+
+  /**
+   * Backwards-compatible wrapper that writes distinct 'research' and 'recording'
+   * records to public.consent_records (legacy interview_consent table has 0 rows
+   * and is preserved untouched in DB until explicitly deprecated).
+   */
+  async function saveConsent(record) {
+    const nowIso = new Date().toISOString();
+    const researchGranted = !record.optedOut && Boolean(record.researchConsent ?? record.recordingConsent);
+    const recordingGranted = !record.optedOut && Boolean(record.recordingConsent);
+
+    await saveConsentRecord({
+      participantId: record.participantId || null,
+      interviewId: record.interviewId,
+      consentType: 'research',
+      granted: researchGranted,
+      consentSource: 'verbal_call_disclosure',
+      purpose: 'Conduct AI-assisted research interview',
+      wordingShown: 'Hello, I am an AI research interviewer calling from ConsultIt. Do I have your consent to participate in this research interview?',
+      grantedAt: record.consentTimestamp || nowIso,
+      revokedAt: record.optOutAt || null,
+    });
+
+    await saveConsentRecord({
+      participantId: record.participantId || null,
+      interviewId: record.interviewId,
+      consentType: 'recording',
+      granted: recordingGranted,
+      consentSource: 'verbal_call_disclosure',
+      purpose: 'Transcribe conversation for research notes',
+      wordingShown: 'Separately, may I transcribe our conversation for research notes?',
+      grantedAt: record.consentTimestamp || nowIso,
+      revokedAt: record.optOutAt || null,
+    });
   }
 
   /**
@@ -186,6 +246,7 @@ export function createVoiceRepository({
     saveInterview,
     findInterviewById,
     findInterviewByCallSid,
+    saveConsentRecord,
     saveConsent,
     insertTurnIdempotent,
     listTurns,
