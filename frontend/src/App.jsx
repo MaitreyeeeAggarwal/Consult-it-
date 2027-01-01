@@ -1,14 +1,23 @@
-import React, { useEffect, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import LandingPage from './components/LandingPage'
 import AuthView from './components/AuthView'
 import ReportForm from './components/ReportForm'
 import ReportLoading from './components/ReportLoading'
-import ReportView from './components/ReportView'
-import ReportHistory from './components/ReportHistory'
-import ResearchPlannerView from './components/ResearchPlannerView'
 import { SAMPLE_REPORT_PAYLOAD } from './data/sampleReport'
 import { apiUrl } from './config/api'
 import { supabase, isSupabaseAuthConfigured, authFetch } from './config/supabase'
+
+const ReportView = lazy(() => import('./components/ReportView'))
+const ReportHistory = lazy(() => import('./components/ReportHistory'))
+const ResearchPlannerView = lazy(() => import('./components/ResearchPlannerView'))
+
+function ViewLoadingFallback() {
+  return (
+    <div style={{ minHeight: '60vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#52606d', fontFamily: 'var(--font-sans)', fontSize: '0.85rem' }}>
+      Loading workspace view…
+    </div>
+  )
+}
 
 const CACHE_KEY = 'consultit_reports_cache'
 
@@ -278,33 +287,37 @@ function App() {
         />
       )}
       {step === 'result' && (
-        <ReportView
-          report={reportData?.report}
-          company={reportData?.company || formData.company}
-          type={reportData?.type || formData.type}
-          geography={reportData?.geography || formData.geography}
-          depth={reportData?.depth || formData.depth}
-          persistenceStatus={reportData?.report?.persistence_status === 'SAVED' ? 'SAVED' : persistenceStatus}
-          persistenceError={persistenceError}
-          onRetrySave={reportData ? () => persistReportToRemote(reportData, formData) : null}
-          onSignIn={() => {
-            setPendingStep('result')
-            setStep('auth')
-          }}
-          onHome={() => setStep('landing')}
-          onNewReport={() => setStep('form')}
-          onViewHistory={() => setStep('history')}
-          onPlanInterviews={() => setStep('planner')}
-        />
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <ReportView
+            report={reportData?.report}
+            company={reportData?.company || formData.company}
+            type={reportData?.type || formData.type}
+            geography={reportData?.geography || formData.geography}
+            depth={reportData?.depth || formData.depth}
+            persistenceStatus={reportData?.report?.persistence_status === 'SAVED' ? 'SAVED' : persistenceStatus}
+            persistenceError={persistenceError}
+            onRetrySave={reportData ? () => persistReportToRemote(reportData, formData) : null}
+            onSignIn={() => {
+              setPendingStep('result')
+              setStep('auth')
+            }}
+            onHome={() => setStep('landing')}
+            onNewReport={() => setStep('form')}
+            onViewHistory={() => setStep('history')}
+            onPlanInterviews={() => setStep('planner')}
+          />
+        </Suspense>
       )}
       {step === 'planner' && (
-        <ResearchPlannerView
-          company={reportData?.company || formData.company}
-          geography={reportData?.geography || formData.geography}
-          dossier={reportData?.report}
-          onBack={() => setStep('result')}
-          onHome={() => setStep('landing')}
-        />
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <ResearchPlannerView
+            company={reportData?.company || formData.company}
+            geography={reportData?.geography || formData.geography}
+            dossier={reportData?.report}
+            onBack={() => setStep('result')}
+            onHome={() => setStep('landing')}
+          />
+        </Suspense>
       )}
       {step === 'error' && (
         <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '40px', fontFamily: 'var(--font-sans)' }}>
@@ -339,23 +352,25 @@ function App() {
         </div>
       )}
       {step === 'history' && (
-        <ReportHistory
-          userId={guestId}
-          onBack={() => setStep('landing')}
-          onNewReport={() => setStep('form')}
-          onSelectReport={(saved) => {
-            setPersistenceStatus(saved.content?.persistence_status || 'SAVED')
-            setPersistenceError(null)
-            setReportData({
-              company: saved.company,
-              type: saved.report_type || saved.content?.meta?.type,
-              geography: saved.content?.meta?.geography || 'Global Markets',
-              depth: saved.content?.meta?.depth || 'detailed',
-              report: saved.content,
-            })
-            setStep('result')
-          }}
-        />
+        <Suspense fallback={<ViewLoadingFallback />}>
+          <ReportHistory
+            userId={guestId}
+            onBack={() => setStep('landing')}
+            onNewReport={() => setStep('form')}
+            onSelectReport={(saved) => {
+              setPersistenceStatus(saved.content?.persistence_status || 'SAVED')
+              setPersistenceError(null)
+              setReportData({
+                company: saved.company,
+                type: saved.report_type || saved.content?.meta?.type,
+                geography: saved.content?.meta?.geography || 'Global Markets',
+                depth: saved.content?.meta?.depth || 'detailed',
+                report: saved.content,
+              })
+              setStep('result')
+            }}
+          />
+        </Suspense>
       )}
     </>
   )
