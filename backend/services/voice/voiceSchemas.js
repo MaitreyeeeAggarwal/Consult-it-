@@ -35,6 +35,7 @@ export const StartCallRequestSchema = z.object({
   contactConsent: ConsentProofSchema.optional(),
   explicitParticipantConsent: z.boolean().optional(),
   participantName: z.string().optional(),
+  idempotencyKey: z.string().min(1).max(128).optional(),
 }).superRefine((val, ctx) => {
   if (!val.contactConsent) {
     ctx.addIssue({

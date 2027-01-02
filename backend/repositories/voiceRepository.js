@@ -52,6 +52,47 @@ export function createVoiceRepository({
     return data || null;
   }
 
+  async function findInterviewByIdempotencyKey(idempotencyKey) {
+    if (!idempotencyKey) return null;
+    const { data } = await runDbQuery(
+      'Fetch interview by idempotency key',
+      () =>
+        db
+          .from('interviews')
+          .select('*')
+          .eq('state_snapshot->>idempotencyKey', String(idempotencyKey))
+          .maybeSingle(),
+      { configured }
+    );
+    return data || null;
+  }
+
+  async function saveOutboxEntry(entry) {
+    const { data } = await runDbQuery(
+      'Save transcript outbox entry',
+      () =>
+        db
+          .from('transcript_outbox')
+          .insert([
+            {
+              interview_id: entry.interviewId,
+              turn_index: entry.turnIndex,
+              source_event_id: entry.sourceEventId || null,
+              role: entry.role,
+              text: entry.text,
+              linked_objective_ids: entry.linkedObjectiveIds || [],
+              last_error: entry.lastError || null,
+              attempts: Number(entry.attempts) || 0,
+              status: 'pending',
+            },
+          ])
+          .select()
+          .maybeSingle(),
+      { configured }
+    );
+    return data || null;
+  }
+
   /**
    * Saves a single typed consent record ('contact' | 'research' | 'recording')
    * into the 3-tier public.consent_records audit table.
@@ -246,6 +287,8 @@ export function createVoiceRepository({
     saveInterview,
     findInterviewById,
     findInterviewByCallSid,
+    findInterviewByIdempotencyKey,
+    saveOutboxEntry,
     saveConsentRecord,
     saveConsent,
     insertTurnIdempotent,

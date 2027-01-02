@@ -9,16 +9,31 @@ const OPT_OUT_PATTERNS = [
   /\bend\s+the\s+call\b/i,
   /\bhang\s+up\b/i,
   /\bi\s+want\s+to\s+stop\b/i,
+  /\bwithdraw\s+(my\s+)?consent\b/i,
+  /\bstop\s+the\s+interview\b/i,
+  /\bi\s+withdraw\b/i,
 ];
 
-const CONSENT_NO_PATTERNS = [
+const RESEARCH_NO_PATTERNS = [
   /^\s*(no|nope|nah)\b/i,
   /\bi\s+do\s+not\s+consent\b/i,
   /\bi\s+don'?t\s+consent\b/i,
   /\bnot\s+comfortable\b/i,
+  /\bi\s+decline\b/i,
+  /\bdo\s+not\s+want\s+to\s+participate\b/i,
+  /\bdon'?t\s+want\s+to\s+participate\b/i,
+  /\bno\s+thank\s+you\b/i,
+];
+
+const RECORDING_NO_PATTERNS = [
+  /^\s*(no|nope|nah)\b/i,
   /\bdon'?t\s+record\b/i,
   /\bdo\s+not\s+record\b/i,
-  /\bdecline\b/i,
+  /\bno\s+recording\b/i,
+  /\bnot\s+recorded\b/i,
+  /\bprefer\s+not\s+to\s+be\s+recorded\b/i,
+  /\bdecline\s+(audio\s+)?recording\b/i,
+  /\bwithout\s+recording\b/i,
 ];
 
 const CONSENT_YES_PATTERNS = [
@@ -31,6 +46,7 @@ const CONSENT_YES_PATTERNS = [
   /\bok\b/i,
   /\bfine\b/i,
   /\bthat'?s\s+fine\b/i,
+  /\byou\s+may\b/i,
 ];
 
 export function detectOptOut(utterance = '') {
@@ -39,19 +55,60 @@ export function detectOptOut(utterance = '') {
   return OPT_OUT_PATTERNS.some((re) => re.test(text));
 }
 
-export function detectConsentResponse(utterance = '') {
+export function detectWithdrawal(utterance = '') {
+  return detectOptOut(utterance);
+}
+
+/**
+ * Detects response to RESEARCH PARTICIPATION consent.
+ * Note: saying "don't record me" does NOT decline the interview itself.
+ */
+export function detectResearchConsentResponse(utterance = '') {
   const text = String(utterance || '').trim();
   if (!text) return 'unclear';
-  if (detectOptOut(text) || CONSENT_NO_PATTERNS.some((re) => re.test(text))) return 'declined';
+  if (detectWithdrawal(text)) return 'declined';
+
+  const mentionsNoRecording = RECORDING_NO_PATTERNS.some((re) => re.test(text)) && /\brecord/i.test(text);
+  if (mentionsNoRecording && CONSENT_YES_PATTERNS.some((re) => re.test(text))) {
+    return 'granted';
+  }
+  if (RESEARCH_NO_PATTERNS.some((re) => re.test(text))) return 'declined';
   if (CONSENT_YES_PATTERNS.some((re) => re.test(text))) return 'granted';
   return 'unclear';
 }
 
-export function buildInitialInterviewState({ campaign, interviewPlan, interviewId, participantProfile = {} }) {
+/**
+ * Detects response to OPTIONAL AUDIO RECORDING consent.
+ * Declining audio recording allows continuing an unrecorded interview
+ * (live speech transcription for AI processing is still disclosed).
+ */
+export function detectRecordingConsentResponse(utterance = '') {
+  const text = String(utterance || '').trim();
+  if (!text) return 'unclear';
+  if (detectWithdrawal(text) || RECORDING_NO_PATTERNS.some((re) => re.test(text))) return 'declined';
+  if (CONSENT_YES_PATTERNS.some((re) => re.test(text))) return 'granted';
+  return 'unclear';
+}
+
+/**
+ * Backwards-compatible helper combining opt-out + refusal checks.
+ */
+export function detectConsentResponse(utterance = '') {
+  return detectResearchConsentResponse(utterance);
+}
+
+export function buildInitialInterviewState({
+  campaign,
+  interviewPlan,
+  interviewId,
+  participantProfile = {},
+  idempotencyKey = null,
+}) {
   const durationSeconds = (Number(interviewPlan.durationMinutes) || 15) * 60;
   return {
     campaignId: campaign.campaignId,
     interviewId,
+    idempotencyKey: idempotencyKey || null,
     participantProfile: {
       segment: campaign.targetSegment,
       ...participantProfile,
@@ -78,13 +135,18 @@ export function buildInitialInterviewState({ campaign, interviewPlan, interviewI
     questionsAsked: 0,
     consent: {
       disclosedAi: true,
+      transcriptionDisclosed: true,
+      contactConsent: true,
+      researchConsent: false,
       recordingConsent: false,
       optedOut: false,
       consentTimestamp: null,
+      recordingConsentTimestamp: null,
       optOutAt: null,
     },
-    stage: 'awaiting_consent', // awaiting_consent | active | closing | ended
+    stage: 'awaiting_research_consent', // awaiting_research_consent | awaiting_recording_consent | active | closing | ended
     turnCounter: 0,
+    generationId: 0,
     elapsedStartMs: null,
   };
 }

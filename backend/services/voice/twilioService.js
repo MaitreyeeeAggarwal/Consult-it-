@@ -26,6 +26,8 @@ export function getTwilioConfigStatus() {
   const phoneNumber = Boolean((process.env.TWILIO_PHONE_NUMBER || '').trim());
   const publicBaseUrl = Boolean((process.env.PUBLIC_BASE_URL || '').trim());
   const wsSecretConfigured = Boolean((process.env.VOICE_WS_SECRET || '').trim());
+  const testMode = process.env.VOICE_TEST_MODE !== 'false';
+  const allowlistConfigured = Boolean((process.env.VOICE_TEST_ALLOWLIST || '').trim());
 
   const missing = [];
   if (!accountSid) missing.push('TWILIO_ACCOUNT_SID');
@@ -40,8 +42,34 @@ export function getTwilioConfigStatus() {
     hasPhoneNumber: phoneNumber,
     hasPublicBaseUrl: publicBaseUrl,
     hasWsSecret: wsSecretConfigured,
+    testMode,
+    hasTestAllowlist: allowlistConfigured,
     missing,
   };
+}
+
+/**
+ * Checks whether an outbound phone number is permitted by VOICE_TEST_ALLOWLIST.
+ * Fails closed when test mode is active and no allowlist is configured.
+ */
+export function isPhoneAllowlisted(phoneE164, { allowlistEnv = process.env.VOICE_TEST_ALLOWLIST, testModeEnv = process.env.VOICE_TEST_MODE } = {}) {
+  const testMode = testModeEnv !== 'false';
+  if (!testMode) return { allowed: true, reason: 'test_mode_disabled' };
+
+  const entries = String(allowlistEnv || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (entries.length === 0) {
+    return { allowed: false, reason: 'allowlist_empty_in_test_mode' };
+  }
+
+  const normalized = String(phoneE164 || '').trim();
+  if (entries.includes(normalized)) {
+    return { allowed: true, reason: 'allowlisted' };
+  }
+  return { allowed: false, reason: 'not_in_allowlist' };
 }
 
 function getSigningSecret() {
@@ -67,6 +95,62 @@ export function buildWsToken(interviewId, { callSid = null, ttlSeconds = 300 } =
 }
 
 /**
+ * Verifies an opaque HMAC-signed WS session token (without requiring interviewId in the URL).
+ * Returns { valid, interviewId, callSid, jti, reason }.
+ */
+export function verifyWsTokenOpaque(
+  token,
+  { expectedCallSid = null, consumeJti = true, nowSeconds = Math.floor(Date.now() / 1000) } = {}
+) {
+  const secret = getSigningSecret();
+  if (!secret) return { valid: true, interviewId: null, callSid: null, reason: 'secret_unconfigured' };
+  if (!token) return { valid: false, reason: 'missing_token' };
+
+  const parts = String(token).split('.');
+  if (parts.length !== 2) return { valid: false, reason: 'malformed_token' };
+  const [encoded, sig] = parts;
+
+  const expectedSig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false, reason: 'bad_signature' };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, reason: 'invalid_payload' };
+  }
+
+  if (!payload || !payload.interviewId) return { valid: false, reason: 'missing_interview_id' };
+  if (typeof payload.exp !== 'number' || payload.exp < nowSeconds) {
+    return { valid: false, reason: 'expired' };
+  }
+  if (expectedCallSid && payload.callSid && payload.callSid !== String(expectedCallSid)) {
+    return { valid: false, reason: 'call_sid_mismatch' };
+  }
+
+  pruneExpiredJtis();
+  if (payload.jti) {
+    if (consumedTokenJtis.has(payload.jti)) {
+      return { valid: false, reason: 'token_replayed' };
+    }
+    if (consumeJti) {
+      consumedTokenJtis.set(payload.jti, payload.exp * 1000);
+    }
+  }
+
+  return {
+    valid: true,
+    interviewId: String(payload.interviewId),
+    callSid: payload.callSid ? String(payload.callSid) : null,
+    jti: payload.jti || null,
+  };
+}
+
+/**
  * Verifies HMAC signature, expiration, exact interview/call binding, and prevents token replay.
  */
 export function verifyWsToken(
@@ -78,62 +162,43 @@ export function verifyWsToken(
   if (!secret) return true; // Only bypassed if explicitly unconfigured in local dev
   if (!token || !interviewId) return false;
 
-  const parts = String(token).split('.');
-  if (parts.length !== 2) return false;
-  const [encoded, sig] = parts;
-
-  const expectedSig = crypto.createHmac('sha256', secret).update(encoded).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
-
-  let payload;
-  try {
-    payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-  } catch {
-    return false;
-  }
-
-  if (!payload || payload.interviewId !== String(interviewId)) return false;
-  if (typeof payload.exp !== 'number' || payload.exp < nowSeconds) return false;
-  if (expectedCallSid && payload.callSid && payload.callSid !== String(expectedCallSid)) return false;
-
-  pruneExpiredJtis();
-  if (payload.jti) {
-    if (consumedTokenJtis.has(payload.jti)) {
-      return false; // Replay blocked!
-    }
-    if (consumeJti) {
-      consumedTokenJtis.set(payload.jti, payload.exp * 1000);
-    }
-  }
-
-  return true;
+  const res = verifyWsTokenOpaque(token, { expectedCallSid, consumeJti, nowSeconds });
+  if (!res.valid) return false;
+  return res.interviewId === String(interviewId);
 }
 
 /**
  * Generates TwiML for Twilio Conversation Relay (NOT raw Media Streams).
- * Explicitly separates research participation consent from optional recording consent.
+ * Passes ONLY a short-lived opaque sessionToken via <Parameter> — no PII, phone numbers,
+ * transcripts, or LLM prompts are exposed in TwiML parameters or the WebSocket URL.
  */
-export function buildConversationRelayTwiml({ interviewId, callSid = null, publicBaseUrl, welcomeGreeting }) {
+export function buildConversationRelayTwiml({
+  interviewId,
+  callSid = null,
+  publicBaseUrl,
+  welcomeGreeting,
+  wsPath = '/voice/relay',
+}) {
   const base = String(publicBaseUrl || process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
   const token = buildWsToken(interviewId, { callSid });
-  const params = new URLSearchParams({ interviewId });
-  if (token) params.set('token', token);
-  const wsUrl = `${wsBase}/api/voice/ws?${params.toString()}`;
+  const normalizedPath = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
+  const wsUrl = `${wsBase}${normalizedPath}`;
 
   const vr = new VoiceResponse();
   const connect = vr.connect();
   const relay = connect.conversationRelay({
     url: wsUrl,
+    applicationReconnect: 'true',
     welcomeGreeting:
       welcomeGreeting ||
-      'Hello, I am an AI research interviewer calling from ConsultIt. Before we begin, do I have your consent to participate in this research interview, and separately, may I transcribe our conversation for research notes?',
+      'Hello, I am an AI research interviewer calling from ConsultIt. I use live speech transcription to process our conversation during this call. Before we begin, do I have your consent to participate in this research interview?',
     interruptible: 'any',
     transcriptionProvider: 'deepgram',
   });
-  relay.parameter({ name: 'interviewId', value: interviewId });
+  if (token) {
+    relay.parameter({ name: 'sessionToken', value: token });
+  }
 
   return vr.toString();
 }
@@ -144,6 +209,10 @@ export function validateTwilioWebhookSignature({ signature, url, params }) {
   if (!shouldValidate || !authToken) return true;
   if (!signature || !url) return false;
   return twilio.validateRequest(authToken, signature, url, params || {});
+}
+
+export function validateTwilioWsSignature({ signature, url, params = {} }) {
+  return validateTwilioWebhookSignature({ signature, url, params });
 }
 
 export async function createOutboundCall({ interviewId, toPhoneNumber, twilioClientFactory }) {

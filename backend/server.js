@@ -7,6 +7,7 @@ import reportRoutes from './routes/reportRoutes.js';
 import researchPlannerRoutes from './routes/researchPlannerRoutes.js';
 import interviewRoutes from './routes/interviewRoutes.js';
 import campaignRoutes from './routes/campaignRoutes.js';
+import recruitmentRoutes from './routes/recruitmentRoutes.js';
 import voiceRoutes from './routes/voiceRoutes.js';
 import jobRoutes from './routes/jobRoutes.js';
 import { attachVoiceWebSocketServer } from './services/voice/voiceWebSocket.js';
@@ -27,6 +28,7 @@ app.use('/api', reportRoutes);
 app.use('/api', researchPlannerRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', campaignRoutes);
+app.use('/api', recruitmentRoutes);
 app.use('/api', voiceRoutes);
 app.use('/api', jobRoutes);
 
@@ -57,6 +59,6 @@ const server = http.createServer(app);
 attachVoiceWebSocketServer(server);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server is running on 0.0.0.0:${PORT} (HTTP + ConversationRelay WS at /api/voice/ws)`);
+  console.log(`Server is running on 0.0.0.0:${PORT} (HTTP + ConversationRelay WS at /voice/relay and /api/voice/ws)`);
   void researchJobWorker.recoverStaleJobs();
 });

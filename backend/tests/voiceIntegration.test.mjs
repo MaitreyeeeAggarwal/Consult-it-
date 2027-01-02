@@ -135,16 +135,28 @@ const sampleApprovedPlan = {
   ],
 };
 
-// Test 1: TwiML uses ConversationRelay (NOT raw Media Streams)
+const sampleContactConsent = {
+  granted: true,
+  consentSource: 'written_opt_in',
+  purpose: 'Pilot voice research interview',
+  wordingShown: 'I agree to be contacted by phone for a ConsultIt AI research interview.',
+  grantedAt: '2027-01-01T10:00:00.000Z',
+};
+
+// Test 1: TwiML uses ConversationRelay (NOT raw Media Streams) with opaque sessionToken
 {
   const twiml = buildConversationRelayTwiml({
     interviewId: 'int_123',
     publicBaseUrl: 'https://consultit-test.ngrok.app',
   });
   assert.ok(twiml.includes('<ConversationRelay'), 'TwiML must use <ConversationRelay>');
-  assert.ok(twiml.includes('wss://consultit-test.ngrok.app/api/voice/ws'), 'Must use wss:// WS URL');
+  assert.ok(twiml.includes('wss://consultit-test.ngrok.app/voice/relay'), 'Must use wss:// /voice/relay WS URL');
+  assert.ok(twiml.includes('applicationReconnect="true"'), 'Must enable applicationReconnect');
+  assert.ok(twiml.includes('interruptible="any"'), 'Must enable interruptible="any"');
   assert.ok(!twiml.includes('<Stream'), 'Must NOT use raw Media Streams');
+  assert.ok(!twiml.includes('int_123'), 'Must NOT expose raw interviewId in TwiML XML');
   assert.ok(twiml.toLowerCase().includes('ai research interviewer'), 'Must disclose AI interviewer');
+  assert.ok(twiml.toLowerCase().includes('live speech transcription'), 'Must disclose live speech transcription');
 }
 
 // Test 2: CRITICAL SAFETY — If session persistence fails, NO outbound Twilio call is placed!
@@ -162,6 +174,8 @@ const sampleApprovedPlan = {
     },
     interviewPlanRepo: { findById: async () => sampleApprovedPlan },
     voiceRepo: failingVoiceRepo,
+    allowlistEnv: '+14155550123',
+    testModeEnv: 'true',
     placeCall: async () => {
       twilioCalled = true;
       return { callSid: 'CA_SHOULD_NOT_HAPPEN', status: 'initiated' };
@@ -173,19 +187,21 @@ const sampleApprovedPlan = {
       sessionSvc.startConsentedInterviewCall({
         campaignId: 'camp_vtest',
         toPhoneNumber: '+14155550123',
-        explicitParticipantConsent: true,
+        contactConsent: sampleContactConsent,
       }),
     (err) => err instanceof PersistenceError
   );
   assert.equal(twilioCalled, false, 'Twilio call MUST NOT be placed when session persistence fails');
 }
 
-// Test 3: Rejects call without explicit consent or with unapproved plan
+// Test 3: Rejects call without structured contactConsent or with unapproved plan
 {
   const sessionSvc = createInterviewSessionService({
     campaignRepo: { findById: async () => sampleCampaign },
     interviewPlanRepo: { findById: async () => ({ ...sampleApprovedPlan, status: 'draft' }) },
     voiceRepo: createInMemoryVoiceRepo(),
+    allowlistEnv: '+14155550123',
+    testModeEnv: 'true',
     placeCall: async () => ({ callSid: 'CA_NEVER', status: 'initiated' }),
   });
 
@@ -204,13 +220,13 @@ const sampleApprovedPlan = {
       sessionSvc.startConsentedInterviewCall({
         campaignId: 'camp_vtest',
         toPhoneNumber: '+14155550123',
-        explicitParticipantConsent: true,
+        contactConsent: sampleContactConsent,
       }),
     /APPROVED/i
   );
 }
 
-// Test 4: Full lifecycle — setup -> consent gate -> opening Q -> adaptive follow-up -> LLM fallback -> duplicate turn -> reconnect -> opt-out -> status callback
+// Test 4: Full lifecycle — setup -> research consent -> recording consent -> opening Q -> LLM fallback -> duplicate turn -> reconnect -> opt-out -> status callback
 {
   const voiceRepo = createInMemoryVoiceRepo();
   const transcriptSvc = createTranscriptService({ repo: voiceRepo });
@@ -222,6 +238,8 @@ const sampleApprovedPlan = {
     },
     interviewPlanRepo: { findById: async () => sampleApprovedPlan },
     voiceRepo,
+    allowlistEnv: '+14155550123',
+    testModeEnv: 'true',
     placeCall: async () => {
       placeCallCount += 1;
       return { callSid: 'CA_TEST_001', status: 'initiated' };
@@ -231,7 +249,7 @@ const sampleApprovedPlan = {
   const started = await sessionSvc.startConsentedInterviewCall({
     campaignId: 'camp_vtest',
     toPhoneNumber: '+14155550123',
-    explicitParticipantConsent: true,
+    contactConsent: sampleContactConsent,
   });
   assert.equal(placeCallCount, 1);
   assert.equal(started.persistence_status, 'SAVED');
@@ -258,7 +276,7 @@ const sampleApprovedPlan = {
   assert.equal(setupRes.endCall, false);
   assert.equal(setupRes.reconnected, false);
 
-  // Unclear consent -> clarifies
+  // Unclear research consent -> clarifies
   const unclear = await processor.handlePrompt({
     interviewId: started.interviewId,
     voicePrompt: 'Uh what was that?',
@@ -267,15 +285,14 @@ const sampleApprovedPlan = {
   assert.equal(unclear.endCall, false);
   assert.ok(unclear.replyText.toLowerCase().includes('permission'));
 
-  // Grant consent -> asks opening approved question q-1
-  const granted = await processor.handlePrompt({
+  // Grant research consent -> separately requests audio recording consent
+  const researchGranted = await processor.handlePrompt({
     interviewId: started.interviewId,
     voicePrompt: 'Yes, I consent, go ahead.',
     sourceEventId: 'evt_2',
   });
-  assert.equal(granted.consentGranted, true);
-  assert.equal(granted.replyText, sampleApprovedPlan.interviewGuide[0].text);
-  assert.equal(voiceRepo.consents.at(-1).recordingConsent, true);
+  assert.equal(researchGranted.researchConsentGranted, true);
+  assert.ok(researchGranted.replyText.toLowerCase().includes('audio recording'));
 
   // Duplicate event evt_2 -> ignored (no duplicate reply!)
   const dup = await processor.handlePrompt({
@@ -285,6 +302,16 @@ const sampleApprovedPlan = {
   });
   assert.equal(dup.duplicate, true);
   assert.equal(dup.replyText, null);
+
+  // Grant recording consent -> asks opening approved question q-1
+  const recGranted = await processor.handlePrompt({
+    interviewId: started.interviewId,
+    voicePrompt: 'Yes, recording is fine.',
+    sourceEventId: 'evt_2b',
+  });
+  assert.equal(recGranted.recordingConsentGranted, true);
+  assert.ok(recGranted.replyText.includes(sampleApprovedPlan.interviewGuide[0].text));
+  assert.equal(voiceRepo.consents.at(-1).recordingConsent, true);
 
   // Active turn with LLM timeout -> falls back safely to approved q-2
   const active = await processor.handlePrompt({

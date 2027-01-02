@@ -10,6 +10,7 @@ import { supabase, isSupabaseAuthConfigured, authFetch } from './config/supabase
 import ReportView from './components/ReportView'
 import ReportHistory from './components/ReportHistory'
 import ResearchPlannerView from './components/ResearchPlannerView'
+import PublicRecruitmentPage from './components/PublicRecruitmentPage'
 
 class ViewErrorBoundary extends React.Component {
   constructor(props) {
@@ -276,6 +277,27 @@ function App() {
       setErrorCode(err.code || null)
       setStep('error')
     }
+  }
+
+  const [recruitToken, setRecruitToken] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('recruit') || ''
+    } catch {
+      return ''
+    }
+  })
+
+  if (recruitToken) {
+    return (
+      <PublicRecruitmentPage
+        shareToken={recruitToken}
+        onHome={() => {
+          window.history.replaceState({}, '', window.location.pathname)
+          setRecruitToken('')
+          setStep('landing')
+        }}
+      />
+    )
   }
 
   return (

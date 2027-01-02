@@ -57,6 +57,25 @@ export function createTranscriptService({
       failedAt: new Date().toISOString(),
     };
     unresolvedWrites.push(entry);
+
+    // Durable fallback: write failed turn to public.transcript_outbox if repo supports it.
+    if (typeof repo.saveOutboxEntry === 'function') {
+      try {
+        await repo.saveOutboxEntry({
+          interviewId,
+          turnIndex,
+          sourceEventId: sourceEventId || null,
+          role,
+          text,
+          linkedObjectiveIds,
+          lastError: entry.error,
+          attempts: entry.attempts,
+        });
+      } catch (outboxErr) {
+        console.error('[TranscriptService] Outbox fallback write failed:', outboxErr?.message || outboxErr);
+      }
+    }
+
     console.error('[TranscriptService] Turn write failed after bounded retries:', {
       interviewId,
       turnIndex,

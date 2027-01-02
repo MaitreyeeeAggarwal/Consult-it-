@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiUrl } from '../config/api';
 import { authFetch } from '../config/supabase';
+import ParticipantRecruitmentView from './ParticipantRecruitmentView';
 
 const PLANNER_STAGES = [
   { label: 'Classifying secondary evidence inventory', detail: 'Separating established, provisional, conflicting, and unknown claims.' },
@@ -582,6 +583,7 @@ export default function ResearchPlannerView({
                         ['guide', `Interview Guide (${interviewPlan.interviewGuide.length})`],
                         ['rejected', `Filtered Out (${interviewPlan.rejectedCandidates?.length || 0})`],
                         ...(interviewPlan.status === 'approved' ? [['campaign', 'Create Campaign (Pilot)']] : []),
+                        ...(createdCampaign?.campaignId ? [['recruitment', 'Participant Recruitment']] : []),
                       ]
                     : []),
                 ].map(([key, label]) => (
@@ -1080,16 +1082,31 @@ export default function ResearchPlannerView({
                   </form>
 
                   {createdCampaign && (
-                    <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                    <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-2">
                       <div className="font-bold">
                         Pilot Campaign Saved ({createdCampaign.campaignId}) — Status: {createdCampaign.status.replace(/_/g, ' ').toUpperCase()}
                       </div>
                       <div>
                         Linked to frozen Interview Plan <strong>v{createdCampaign.interviewPlanVersion}</strong> ({createdCampaign.targetSampleSize} participants, {createdCampaign.durationMinutes} min). No calls have been initiated.
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('recruitment')}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#0b253a] text-white text-xs font-bold hover:bg-[#173b59]"
+                      >
+                        Open Participant Recruitment &amp; Shareable Link →
+                      </button>
                     </div>
                   )}
                 </div>
+              )}
+
+              {/* Participant Recruitment Stage Tab */}
+              {activeTab === 'recruitment' && createdCampaign?.campaignId && (
+                <ParticipantRecruitmentView
+                  campaignId={createdCampaign.campaignId}
+                  campaignName={createdCampaign.name}
+                />
               )}
             </div>
           )}

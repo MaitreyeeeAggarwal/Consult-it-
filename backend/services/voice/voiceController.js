@@ -35,8 +35,11 @@ export async function initiateVoiceCall(req, res) {
   }
 
   try {
-    const result = await interviewSessionService.startConsentedInterviewCall(parsed.data);
-    res.status(201).json(result);
+    const result = await interviewSessionService.startConsentedInterviewCall({
+      ...parsed.data,
+      ownerUserId: req.user?.id || null,
+    });
+    res.status(result.duplicate ? 200 : 201).json(result);
   } catch (err) {
     sendError(res, err, 'Failed to initiate interview call.');
   }
@@ -61,7 +64,10 @@ export function handleTwimlWebhook(req, res) {
     return res.status(403).type('text/plain').send('Invalid Twilio signature');
   }
 
-  const twiml = buildConversationRelayTwiml({ interviewId: String(interviewId) });
+  const twiml = buildConversationRelayTwiml({
+    interviewId: String(interviewId),
+    callSid: req.body?.CallSid || null,
+  });
   res.status(200).type('text/xml').send(twiml);
 }
 
